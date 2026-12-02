@@ -135,7 +135,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -235,6 +235,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Recording {
     kind: u32,
     inner: Mutex<Inner>,
+    /// True once `inner.back != 0` (monotonic `false -> true`, Release/Acquire).
+    has_back: AtomicBool,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
@@ -261,6 +263,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::default(),
+            has_back: AtomicBool::new(false),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -288,8 +291,7 @@ impl Recording {
     fn run(&self) {
         loop {
             let _permit = WorkPermit::acquire();
-            let need_list = held(&self.inner).back == 0;
-            if need_list
+            if !self.has_back.load(Acquire)
                 && crate::host::emergency_pressure()
                 && let Some(host) = crate::host::host()
             {
@@ -306,6 +308,7 @@ impl Recording {
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
+                    self.has_back.store(true, Release);
                 }
                 (chunk, inner.back as This)
             };
@@ -352,11 +355,72 @@ impl Drop for Recording {
     }
 }
 
+const TLS_WORDS_MAX: usize = 8;
+
+thread_local! {
+    /// Per-thread recycled word streams (zero lock contention on hot chunk hand-overs).
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_words() -> Vec<u64> {
+    let local = TLS_WORDS.with(|cell| cell.borrow_mut().pop());
+    if let Some(v) = local {
+        return v;
+    }
+    let mut batch: [Option<Vec<u64>>; 4] = [None, None, None, None];
+    let mut got = 0usize;
+    {
+        let mut words = held(&WORDS);
+        while got < batch.len() {
+            match words.pop() {
+                Some(v) => {
+                    batch[got] = Some(v);
+                    got += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    if got == 0 {
+        return Vec::with_capacity(CHUNK + 256);
+    }
+    let first = batch[0].take().unwrap();
+    if got > 1 {
+        TLS_WORDS.with(|cell| {
+            let mut local = cell.borrow_mut();
+            for slot in &mut batch[1..got] {
+                if let Some(v) = slot.take() {
+                    if local.len() < TLS_WORDS_MAX {
+                        local.push(v);
+                    }
+                }
+            }
+        });
+    }
+    first
+}
+
 fn give_back(streams: Vec<Vec<u64>>) {
+    let mut overflow = Vec::new();
+    TLS_WORDS.with(|cell| {
+        let mut local = cell.borrow_mut();
+        for mut s in streams {
+            if s.capacity() <= 16 * CHUNK {
+                s.clear();
+                if local.len() < TLS_WORDS_MAX {
+                    local.push(s);
+                } else {
+                    overflow.push(s);
+                }
+            }
+        }
+    });
+    if overflow.is_empty() {
+        return;
+    }
     let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
+    for s in overflow {
+        if words.len() < 1024 {
             words.push(s);
         }
     }
@@ -1009,5 +1073,180 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn tb50_microbench_6t_words_tls_and_wide_guided() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        const THREADS: usize = 6;
+        const ITERS_WORDS: usize = 15_000;
+
+        // 1) Global WORDS mutex vs TLS take_words/give_back under 6-thread contention
+        let global_pool = Arc::new(Mutex::new((0..64).map(|_| Vec::<u64>::with_capacity(CHUNK + 256)).collect::<Vec<_>>()));
+        let b1 = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let pool = global_pool.clone();
+                let b = b1.clone();
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..ITERS_WORDS {
+                        let mut v = pool.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+                        v.push(1);
+                        v.clear();
+                        let mut g = pool.lock().unwrap();
+                        if g.len() < 1024 {
+                            g.push(v);
+                        }
+                    }
+                });
+            }
+        });
+        let words_before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let b2 = Arc::new(Barrier::new(THREADS));
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let b = b2.clone();
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..ITERS_WORDS {
+                        let mut v = take_words();
+                        v.push(1);
+                        give_back(vec![v]);
+                    }
+                });
+            }
+        });
+        let words_after_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 2) wide_each: fetch_add(1) vs guided chunking across 6 persistent threads (4096 items x 400 batches)
+        const ITEMS: usize = 4096;
+        const BATCHES: usize = 400;
+        let next_old = Arc::new(AtomicUsize::new(0));
+        let sum_old = Arc::new(AtomicU64::new(0));
+        let bo_start = Arc::new(Barrier::new(THREADS));
+        let bo_end = Arc::new(Barrier::new(THREADS));
+        let t2 = Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                let next = next_old.clone();
+                let sum = sum_old.clone();
+                let bs = bo_start.clone();
+                let be = bo_end.clone();
+                s.spawn(move || {
+                    let mut acc = 0u64;
+                    for _ in 0..BATCHES {
+                        if tid == 0 {
+                            next.store(0, Release);
+                        }
+                        bs.wait();
+                        loop {
+                            let i = next.fetch_add(1, AcqRel);
+                            if i >= ITEMS {
+                                break;
+                            }
+                            acc = acc.wrapping_add((i as u64).wrapping_mul(2654435761) >> 16);
+                        }
+                        be.wait();
+                    }
+                    sum.fetch_add(acc, Relaxed);
+                });
+            }
+        });
+        let wide_before_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let next_new = Arc::new(AtomicUsize::new(0));
+        let sum_new = Arc::new(AtomicU64::new(0));
+        let bn_start = Arc::new(Barrier::new(THREADS));
+        let bn_end = Arc::new(Barrier::new(THREADS));
+        let t3 = Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                let next = next_new.clone();
+                let sum = sum_new.clone();
+                let bs = bn_start.clone();
+                let be = bn_end.clone();
+                s.spawn(move || {
+                    let mut acc = 0u64;
+                    let denom = THREADS * 2;
+                    for _ in 0..BATCHES {
+                        if tid == 0 {
+                            next.store(0, Release);
+                        }
+                        bs.wait();
+                        loop {
+                            let cur = next.load(Relaxed);
+                            if cur >= ITEMS {
+                                break;
+                            }
+                            let step = ((ITEMS - cur) / denom).clamp(1, 16);
+                            let end = (cur + step).min(ITEMS);
+                            if next.compare_exchange_weak(cur, end, AcqRel, Relaxed).is_ok() {
+                                for i in cur..end {
+                                    acc = acc.wrapping_add((i as u64).wrapping_mul(2654435761) >> 16);
+                                }
+                            }
+                        }
+                        be.wait();
+                    }
+                    sum.fetch_add(acc, Relaxed);
+                });
+            }
+        });
+        let wide_after_ms = t3.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(sum_old.load(Relaxed), sum_new.load(Relaxed));
+
+        // 3) Recording::run 2-lock vs 1-lock (has_back atomic) under 6 threads
+        let rec = Arc::new(Recording::new(0));
+        rec.inner.lock().unwrap().back = 1;
+        rec.has_back.store(true, Release);
+        let b3 = Arc::new(Barrier::new(THREADS));
+        let t4 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let r = rec.clone();
+                let b = b3.clone();
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..20_000 {
+                        let _need = held(&r.inner).back == 0;
+                        let _back = held(&r.inner).back;
+                    }
+                });
+            }
+        });
+        let run_before_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+        let b4 = Arc::new(Barrier::new(THREADS));
+        let t5 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let r = rec.clone();
+                let b = b4.clone();
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..20_000 {
+                        let _need = !r.has_back.load(Acquire);
+                        let _back = held(&r.inner).back;
+                    }
+                });
+            }
+        });
+        let run_after_ms = t5.elapsed().as_secs_f64() * 1e3;
+        // Clear synthetic sentinel before `Recording::drop` runs.
+        rec.inner.lock().unwrap().back = 0;
+
+        println!(
+            "TB50_MICROBENCH_6T:\n  WORDS_TLS: before={words_before_ms:.2}ms after={words_after_ms:.2}ms speedup={:.2}x\n  WIDE_GUIDED: before={wide_before_ms:.2}ms after={wide_after_ms:.2}ms speedup={:.2}x\n  RUN_HAS_BACK: before={run_before_ms:.2}ms after={run_after_ms:.2}ms speedup={:.2}x",
+            words_before_ms / words_after_ms.max(0.001),
+            wide_before_ms / wide_after_ms.max(0.001),
+            run_before_ms / run_after_ms.max(0.001),
+        );
     }
 }

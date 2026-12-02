@@ -303,6 +303,8 @@ impl Worker {
     }
 
     fn work(self) {
+        // (TB74) These uploads copy the staging buffer themselves: never detiled on the card.
+        super::cpu_detile_only();
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -320,6 +322,10 @@ impl Worker {
                 }
             }
             let failed: Vec<_> = jobs.extract_if(.., |job| {
+                // (TB74) The last detile went to the card: the buffer is behind, detiled anew.
+                if job.staging.stale.load(std::sync::atomic::Ordering::Relaxed) {
+                    job.staging.forget();
+                }
                 job.staging.refresh();
                 let last = job.staging.last.lock().unwrap_or_else(|e| e.into_inner());
                 // Treat an un-detiled staging buffer (`hash.is_none()`, e.g.

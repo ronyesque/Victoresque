@@ -89,6 +89,11 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// (TB74, `VICTORY_GPU_DETILE`) The last detile, done on the card: the slices of the
+    /// card's ring its bytes are in, for the next prelude's copies (taken by them).
+    card: Mutex<Option<Arc<crate::detile::Upload>>>,
+    /// (TB74) The staging buffer does not hold the last detile (it went to the card).
+    stale: std::sync::atomic::AtomicBool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -913,6 +918,11 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // (TB74) An upload is due and the last detile went to the card with its slices taken
+        // already: the staging buffer is behind, detiled again first.
+        if crate::detile::on() && (!self.staging.uploaded.load(Relaxed) || self.staging.dirty.load(Relaxed)) {
+            self.staging.current_for_upload();
+        }
         let last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
         let Some(first_upload) = last.claim(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
@@ -963,8 +973,42 @@ impl PreludeUpload {
         if let Some((levels, bytes)) = prefill {
             let _p2_pf = crate::phase2_prof::span(crate::phase2_prof::t::PREL_PREFILL);
             if prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes) {
+                crate::resource::bump_view_gen(self.resource);
                 crate::texlate::whole(self.resource);
             }
+        }
+        // (TB74) The last detile was done on the card: the copies read its slice of the card's
+        // ring (detiled by this submission's first list, or by an earlier submission on this
+        // queue), which is held until this submission has run.
+        let card = self.staging.card.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(upload) = card
+            && let Some(out) = crate::detile::out_buffer()
+        {
+            for (i, footprint) in self.staging.footprints.iter().enumerate() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above; the ring lives for the run.
+                    pResource: unsafe { std::mem::transmute_copy(&out) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: upload.out_offset() + footprint.Offset,
+                            ..*footprint
+                        },
+                    },
+                };
+                // SAFETY: an open prelude list; both locations name live resources.
+                unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            }
+            crate::detile::reuse(&upload);
+            return;
         }
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
@@ -1556,6 +1600,35 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // (TB74, `VICTORY_GPU_DETILE`) At submission, on the card: title memory as read goes
+        // into a slice of the raw ring, and this submission's first list detiles it into a
+        // slice of the card's ring; the list's prelude copies from there. Any refusal, and
+        // the threads of uploads ahead, detile on the CPU as before.
+        // Linear textures (video planes among them) stay on the CPU: their detile is a copy of
+        // rows, and the card's gave other bytes than the CPU's for 13 of 3,922 checks, all of
+        // them linear one-byte video planes (run 20261202-223133).
+        if crate::detile::on()
+            && !CPU_DETILE_ONLY.get()
+            && self.layout.desc.swizzle != victory_formats::texture::Swizzle::LINEAR
+            && crate::detile::ready()
+        {
+            match crate::detile::reserve(&self.layout, &self.subs(), tiled.len() as u64, self.bytes) {
+                Ok(upload) => {
+                    let expected = if crate::detile::check_due() { self.expected(tiled, held) } else { None };
+                    crate::detile::fill(&upload, tiled, held, expected);
+                    *self.card.lock().unwrap_or_else(|e| e.into_inner()) = Some(upload);
+                    self.stale.store(true, Relaxed);
+                    if let Some(judged) = judged {
+                        self.judged[0].store(judged[0], Relaxed);
+                        self.judged[1].store(judged[1], Relaxed);
+                        self.detiled.store(held, Relaxed);
+                    }
+                    self.dirty.store(true, Release);
+                    return true;
+                }
+                Err(why) => crate::detile::refused(why),
+            }
+        }
         let parts = self.footprints.iter().zip(&self.rows).enumerate().map(
             |(i, (footprint, &rows))| {
                 let (mip, slice) = self.part(i);
@@ -1577,6 +1650,12 @@ impl Staging {
             tracing::warn!(?e, mip, slice, "texture not detiled");
             return false;
         }
+        // (TB74) The staging buffer holds the last detile again; slices on the card that a
+        // prelude did not take go back to the ring behind their submission's fence.
+        if crate::detile::on() {
+            self.card.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.stale.store(false, Relaxed);
+        }
         if let Some(judged) = judged {
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
@@ -1585,6 +1664,78 @@ impl Staging {
         self.dirty.store(true, Release);
         true
     }
+}
+
+impl Staging {
+    /// (TB74) The subresources of the staging layout, for `crate::detile::reserve`.
+    fn subs(&self) -> Vec<crate::detile::Sub> {
+        self.footprints
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .map(|(i, (f, &rows))| {
+                let (mip, slice) = self.part(i);
+                crate::detile::Sub {
+                    mip,
+                    slice,
+                    offset: f.Offset,
+                    row_pitch: u64::from(f.Footprint.RowPitch),
+                    rows,
+                    depth: f.Footprint.Depth,
+                }
+            })
+            .collect()
+    }
+
+    /// (TB74) What the card's detile of `read` must give (`VICTORY_GPU_DETILE_VERIFY`): the
+    /// CPU's detile into a buffer laid out as the staging buffer, and the ranges that are the
+    /// texture's (rows without padding; the whole part for levels not held, zeros). `None`
+    /// if the CPU cannot detile it.
+    fn expected(&self, read: &[u8], held: u32) -> Option<crate::detile::Expected> {
+        let mut bytes = vec![0u8; self.bytes as usize];
+        let mut ranges = Vec::new();
+        let n = u64::from(self.layout.desc.element_bytes);
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let at = footprint.Offset as usize;
+            let len = (pitch * rows as usize * f.Depth as usize).min(bytes.len().saturating_sub(at));
+            if mip < 32 && held & (1 << mip) == 0 {
+                ranges.push((at as u64, len as u64));
+                continue;
+            }
+            self.layout.detile(read, mip, slice, bytes.get_mut(at..at + len)?, pitch, pitch * rows as usize).ok()?;
+            let m = self.layout.mips.get(mip as usize)?;
+            for z in 0..u64::from(m.depth) {
+                for y in 0..u64::from(m.height) {
+                    ranges.push((at as u64 + z * (pitch as u64 * u64::from(rows)) + y * pitch as u64, u64::from(m.width) * n));
+                }
+            }
+        }
+        Some(crate::detile::Expected { bytes, ranges, what: format!("{:?} at {:#x}", self.layout.desc, self.memory as usize) })
+    }
+
+    /// (TB74) Before an upload that would copy the staging buffer: if the last detile went
+    /// to the card and its slices were taken already, the buffer is behind; detiled again
+    /// now (on the card or the CPU), whatever the hash says.
+    pub(crate) fn current_for_upload(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.stale.load(Relaxed) && self.card.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            self.forget();
+            self.refresh();
+        }
+    }
+}
+
+thread_local! {
+    /// (TB74) Set on threads whose uploads copy the staging buffer themselves (uploads ahead).
+    static CPU_DETILE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (TB74) This thread detiles on the CPU only (`crate::detile` never takes its uploads).
+pub(crate) fn cpu_detile_only() {
+    CPU_DETILE_ONLY.set(true);
 }
 
 struct DetilePart {
@@ -1652,8 +1803,47 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
+    let safecopy = crate::safecopy::on();
     let mut print = 0u128;
     READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.len() < 3 * WINDOW {
+            read.resize(3 * WINDOW, 0);
+        }
+        let mut take = |from: usize, bytes: usize| {
+            let src = (at as usize + from) as *const u8;
+            // Fast path: direct SEH-guarded copy skips pre-zeroing 16 KiB and
+            // avoids `copy_mapped` overhead when all pages are mapped (~99.9%).
+            // SAFETY: `read` is writable for `bytes`; `safecopy::copy` catches
+            // any unmapped source page and returns false without UB.
+            let ok = safecopy && unsafe { crate::safecopy::copy(read.as_mut_ptr(), src, bytes) };
+            if !ok {
+                read[..bytes].fill(0);
+                crate::host::copy_mapped(read.as_mut_ptr(), src, bytes, false);
+            }
+            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+        };
+        if len <= 3 * WINDOW {
+            take(0, len);
+        } else {
+            take(0, WINDOW);
+            take((len / 2) & !0xfff, WINDOW);
+            take(len - WINDOW, WINDOW);
+        }
+    });
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
+#[cfg(test)]
+pub(crate) fn fingerprint_legacy(at: u64, len: u64) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    thread_local! {
+        static READ_LEG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let len = len as usize;
+    let mut print = 0u128;
+    READ_LEG.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
@@ -2025,6 +2215,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        card: Mutex::new(None),
+        stale: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,

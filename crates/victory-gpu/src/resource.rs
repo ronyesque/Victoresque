@@ -1210,6 +1210,8 @@ pub(crate) struct HostTexture {
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    grown_from_smaller: bool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
@@ -1506,8 +1508,37 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         r.host.used.store(0, Relaxed);
+        bump_view_gen(this as usize);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Striped generation counters bumped whenever a title texture's host copy,
+/// mip base, prefilled levels, or tiled first-shown level changes. Read by
+/// the inter-list descriptor table cache (`draw.rs`) to invalidate cached
+/// tables whose descriptor words stayed identical.
+const VIEW_GEN_BUCKETS: usize = 4096;
+static VIEW_GEN: [std::sync::atomic::AtomicU64; VIEW_GEN_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; VIEW_GEN_BUCKETS];
+
+#[inline]
+pub(crate) fn view_gen_bucket(resource: usize) -> u16 {
+    ((resource >> 6) & (VIEW_GEN_BUCKETS - 1)) as u16
+}
+
+#[inline]
+pub(crate) fn view_gen_at(bucket: u16) -> u64 {
+    VIEW_GEN[usize::from(bucket) & (VIEW_GEN_BUCKETS - 1)].load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn view_gen(resource: usize) -> u64 {
+    view_gen_at(view_gen_bucket(resource))
+}
+
+#[inline]
+pub(crate) fn bump_view_gen(resource: usize) {
+    VIEW_GEN[usize::from(view_gen_bucket(resource))].fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1773,7 +1804,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        let grown = r.host.grown.swap(false, Relaxed);
+        host.grown.store(grown, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            host.grown_from_smaller = grown;
+        }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -1787,9 +1823,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            crate::evict::note_came_back(this as usize);
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        bump_view_gen(this as usize);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2213,12 +2251,19 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// A title-filled host texture read in the last this many frames is never
+/// let go by [`let_go_idle`], whatever the pressure (TB46: emergency pressure
+/// let go what was idle 250 ms and 4 frames, which at 8 fps is every texture
+/// a frame in two reads, made and uploaded again the next second).
+pub(crate) const TEXTURE_READ_FRAMES: u64 = 30;
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    const READ_FRAMES: u64 = TEXTURE_READ_FRAMES;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2292,7 +2337,7 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, READ_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2330,7 +2375,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, READ_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
         lock_checks += 1;
@@ -2341,7 +2386,7 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, READ_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -2359,6 +2404,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            bump_view_gen(at);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2387,6 +2433,10 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    // TB70 (patch 0007): release `textures()` BEFORE `evict::slot_evict` to
+    // prevent self-deadlock when `slot_evict` scans textures.
+    drop(all);
+    crate::evict::slot_evict(memory, idle_ms, IDLE_FRAMES);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2402,6 +2452,162 @@ pub(crate) fn let_go_idle() {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// TB70 hook for `evict::slot_evict`: scans `textures()` once (briefly under
+/// lock, released before returning) and returns idle candidates
+/// `(resource_ptr, used_stamp, bytes, fb_old_enough)` + `raw_com_ptr -> resource_ptr`.
+#[cfg(windows)]
+pub(crate) fn evict_candidates(
+    idle_ms: u64,
+    idle_frames: u64,
+    now_ms: u64,
+    is_protected: impl Fn(usize, u64) -> bool,
+) -> (Vec<(usize, u64, u64, bool)>, std::collections::HashMap<usize, usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    let fb_idle_ms = crate::feedback::idle_ms();
+    let mut copies = Vec::new();
+    let mut raws = std::collections::HashMap::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: texture stays registered until `Drop for Resource` removes it under `all`.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, idle_frames) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        if is_protected(at, now_ms) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else {
+            continue;
+        };
+        if let Some((host, _)) = made.as_ref()
+            && std::sync::Arc::strong_count(host) == 1
+        {
+            let raw = host.texture.as_raw() as usize;
+            let fb_old = crate::host::long_ago(used, fb_idle_ms, idle_frames);
+            copies.push((at, used, host.bytes, fb_old));
+            raws.insert(raw, at);
+        }
+    }
+    (copies, raws)
+}
+
+/// TB70 hook for `evict::slot_evict`: evicts a single texture `at` whose only
+/// extra COM references are `slots` (descriptor heap slots). Returns
+/// `Some((bytes_freed, slots_reset))` on success, `None` if raced/in-use.
+#[cfg(windows)]
+pub(crate) fn evict_one(
+    at: usize,
+    slots: &[(usize, u32)],
+    park: bool,
+    idle_ms: u64,
+    idle_frames: u64,
+) -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    // Verify `at` is still live under `textures()`, then release `textures()`
+    // before touching descriptor heaps (preserves strict lock ordering).
+    let raw_expected = {
+        let all = textures();
+        if !all.contains(&at) {
+            return None;
+        }
+        // SAFETY: `at` is in `textures()` while `all` is held.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.try_lock().ok()?;
+        let (host, _) = made.as_ref()?;
+        if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
+            || std::sync::Arc::strong_count(host) != 1
+            || crate::host::references(&host.texture) as usize != 1 + slots.len()
+        {
+            return None;
+        }
+        host.texture.as_raw() as usize
+    };
+    let reset = crate::descriptor::reset_evicted_slots(slots, raw_expected, park);
+    if reset == 0 && !slots.is_empty() {
+        return None;
+    }
+    let gone = {
+        let all = textures();
+        if !all.contains(&at) {
+            return None;
+        }
+        // SAFETY: `at` is in `textures()` while `all` is held.
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = made.as_ref().is_some_and(|(host, _)| {
+            host.texture.as_raw() as usize == raw_expected
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if ok {
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            r.host.used.store(0, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    if let Some((host, _)) = gone {
+        // SAFETY: `at` was just verified live; `gone` is atomic.
+        let r = unsafe { &*(at as *const Resource) };
+        r.host.gone.store(true, Relaxed);
+        bump_view_gen(at);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        let bytes = host.bytes;
+        crate::host::retire(host);
+        Some((bytes, reset))
+    } else {
+        None
+    }
+}
+
+/// Snapshot only. Reference counts exclude a caller holding the borrowed
+/// pointer from `host_resource` before it records the list or descriptor.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn tb64_idle_texture_census() -> ([[u64; 2]; 5], [u64; 2], usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut idle = [[0, 0]; 5];
+    let mut busy = 0;
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: the resource cannot leave the registry under this guard.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if !fills(&r.desc) || (used != 0 && !crate::host::long_ago(used, 30_000, 60)) {
+            continue;
+        }
+        let made = match r.host.made.try_lock() {
+            Ok(made) => made,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => { busy += 1; continue; }
+        };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let used = r.host.used.load(Relaxed);
+        if (used != 0 && !crate::host::long_ago(used, 30_000, 60))
+            || std::sync::Arc::strong_count(host) != 1
+            || crate::host::references(&host.texture) != 1
+        {
+            continue;
+        }
+        let kind = if used == 0 { 0 }
+            else if host.grown_from_smaller { 1 }
+            else if host.base > 0 { 2 }
+            else if r.host.gone.load(Relaxed) { 3 }
+            else { 4 };
+        idle[kind][0] += 1;
+        idle[kind][1] += host.bytes;
+    }
+    drop(all);
+    let replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = [replaced.len() as u64, replaced.iter().map(|(_, (copy, _))| copy.bytes).sum()];
+    (idle, pending, busy)
+}
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -2557,6 +2763,8 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            grown_from_smaller: false,
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
@@ -2584,6 +2792,8 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            grown_from_smaller: false,
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
@@ -3037,8 +3247,10 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        let self_ptr = std::ptr::from_ref::<Resource>(self) as usize;
+        bump_view_gen(self_ptr);
+        crate::texture::forget(self_ptr);
+        crate::descriptor::forget(self_ptr);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3636,6 +3848,21 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn texture_read_in_the_last_frames_is_never_let_go() {
+        use crate::host::long_ago_from;
+        let at = |frame: u64, tenths: u64| (frame << 32) | tenths;
+        let used = at(1000, 50);
+        // Read 29 frames ago, ten minutes back: kept, even at emergency's 250 ms.
+        for ms in [0, 250, 3_000, 600_000] {
+            assert!(!long_ago_from(at(1000 + TEXTURE_READ_FRAMES - 1, 50 + 6_000), used, ms, TEXTURE_READ_FRAMES));
+        }
+        // N frames and the time both past: it may go.
+        assert!(long_ago_from(at(1000 + TEXTURE_READ_FRAMES, 50 + 30), used, 3_000, TEXTURE_READ_FRAMES));
+        // N frames past but not the time: kept.
+        assert!(!long_ago_from(at(1000 + 500, 50 + 29), used, 3_000, TEXTURE_READ_FRAMES));
+    }
     use super::*;
     use crate::object::slot;
 

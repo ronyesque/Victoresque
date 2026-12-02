@@ -157,8 +157,17 @@ pub(crate) mod t {
     pub(crate) const TB_READ: usize = 113;
     pub(crate) const TB_TILE: usize = 114;
     pub(crate) const TB_COPY: usize = 115;
+    // Shadow::update_free: write-watch asks, page-run copies, whole copies.
+    pub(crate) const UPD_WATCH: usize = 116;
+    pub(crate) const UPD_TAKE: usize = 117;
+    pub(crate) const UPD_WHOLE: usize = 118;
+    // watch::writes: range hold, kernel asking, guards, notes.
+    pub(crate) const W_HOLD: usize = 119;
+    pub(crate) const W_KERNEL: usize = 120;
+    pub(crate) const W_GUARD: usize = 121;
+    pub(crate) const W_NOTE: usize = 122;
 
-    pub(crate) const COUNT: usize = 116;
+    pub(crate) const COUNT: usize = 123;
 }
 
 pub(crate) mod c {
@@ -265,8 +274,15 @@ pub(crate) mod c {
     pub(crate) const DEF_STEPS_TAKEN_SKIP: usize = 89;
     pub(crate) const WATCH_ALONE_ASKED: usize = 90;
     pub(crate) const WATCH_ALONE_EMPTY: usize = 91;
+    // watch::writes: how each asking was answered.
+    pub(crate) const W_AHEAD: usize = 92;
+    pub(crate) const W_PUBLISHED: usize = 93;
+    pub(crate) const W_VIEW: usize = 94;
+    pub(crate) const W_AHEAD_HELD: usize = 95;
+    pub(crate) const W_KERNEL_N: usize = 96;
+    pub(crate) const W_GUARD_N: usize = 97;
 
-    pub(crate) const COUNT: usize = 92;
+    pub(crate) const COUNT: usize = 98;
 }
 
 pub(crate) mod lock {
@@ -856,7 +872,7 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
 
     tracing::info!(
         target: "phase2_prof",
-        "PHASE2_DEEP: send[mem={:.2} pairs={:.2} dir={:.2} cpy={:.2}] rf[plan={:.2} ask={:.2} tex={:.2} buf={:.2}] prel[mk={:.2} rst={:.2} up={:.2} pref={:.2} cls={:.2}] def[cpy={:.2} fill={:.2} gwr={:.2} tex={:.2}] | bind[tot={:.2} early_t={:.2} tbl={:.2} listed={:.2} cbv={:.2} read={:.2}] tblx[dir={:.2} hash={:.2} mk={:.2} fl={:.2} dyn={:.2} hit={:.2} mir={:.2}] | d3d[alloc={:.2}ms({:.1}c,{:.1}MB) list_al={:.2}ms({:.1}c) res={:.2}ms({:.1}c) pso_gfx={:.2}ms({:.1}c) pso_cs={:.2}ms({:.1}c) pso_hit={:.1}({:.2}ms)]",
+        "PHASE2_DEEP: send[mem={:.2} pairs={:.2} dir={:.2} cpy={:.2}] rf[plan={:.2} ask={:.2} tex={:.2} buf={:.2} w={:.2} take={:.2} whole={:.2}] prel[mk={:.2} rst={:.2} up={:.2} pref={:.2} cls={:.2}] def[cpy={:.2} fill={:.2} gwr={:.2} tex={:.2}] | bind[tot={:.2} early_t={:.2} tbl={:.2} listed={:.2} cbv={:.2} read={:.2}] tblx[dir={:.2} hash={:.2} mk={:.2} fl={:.2} dyn={:.2} hit={:.2} mir={:.2}] | d3d[alloc={:.2}ms({:.1}c,{:.1}MB) list_al={:.2}ms({:.1}c) res={:.2}ms({:.1}c) pso_gfx={:.2}ms({:.1}c) pso_cs={:.2}ms({:.1}c) pso_hit={:.1}({:.2}ms)]",
         ms(t::SEND_MEM),
         ms(t::SEND_PAIRS),
         ms(t::SEND_DIRECT),
@@ -865,6 +881,9 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
         ms(t::RF_ASK_AHEAD),
         ms(t::RF_TEX_REF),
         ms(t::RF_BUF_UPD),
+        ms(t::UPD_WATCH),
+        ms(t::UPD_TAKE),
+        ms(t::UPD_WHOLE),
         ms(t::PREL_MAKE),
         ms(t::PREL_RESET),
         ms(t::PREL_UPLOADS),
@@ -985,7 +1004,7 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
     let vt_pct = if vt_h + vt_m > 0.0 { vt_h * 100.0 / (vt_h + vt_m) } else { 0.0 };
     tracing::info!(
         target: "phase2_prof",
-        "PHASE2_COPIES_WASTE: upd/f[c={:.0} zero={:.0}({:.0}%) mb={:.1}] cmap/f[c={:.0} fb={:.0} mb={:.1}] badd/f[c={:.0} last={:.0} ahead={:.0} push={:.0}] | views_tls[hit={:.0}({:.1}%) miss={:.0} stale={:.0}] sweep[set={:.0} noop={:.0} recomp={:.0}] prel[c={:.0} empty={:.0} rec={:.0}] def_steps[tot={:.0} skip={:.0}] watch_alone[ask={:.0} empty={:.0}]",
+        "PHASE2_COPIES_WASTE: upd/f[c={:.0} zero={:.0}({:.0}%) mb={:.1}] cmap/f[c={:.0} fb={:.0} mb={:.1}] badd/f[c={:.0} last={:.0} ahead={:.0} push={:.0}] | views_tls[hit={:.0}({:.1}%) miss={:.0} stale={:.0}] sweep[set={:.0} noop={:.0} recomp={:.0}] prel[c={:.0} empty={:.0} rec={:.0}] def_steps[tot={:.0} skip={:.0}] watch_alone[ask={:.0} empty={:.0}] wpath[ahead={:.0} pub={:.0} view={:.0} ahead_held={:.0} kern={:.0} guard={:.0}] wt[hold={:.2} kern={:.2} guard={:.2} note={:.2}]",
         upd_c,
         upd_z,
         upd_z_pct,
@@ -1011,6 +1030,16 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
         cntf(c::DEF_STEPS_TAKEN_SKIP),
         cntf(c::WATCH_ALONE_ASKED),
         cntf(c::WATCH_ALONE_EMPTY),
+        cntf(c::W_AHEAD),
+        cntf(c::W_PUBLISHED),
+        cntf(c::W_VIEW),
+        cntf(c::W_AHEAD_HELD),
+        cntf(c::W_KERNEL_N),
+        cntf(c::W_GUARD_N),
+        ms(t::W_HOLD),
+        ms(t::W_KERNEL),
+        ms(t::W_GUARD),
+        ms(t::W_NOTE),
     );
 }
 

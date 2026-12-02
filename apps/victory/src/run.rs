@@ -372,7 +372,7 @@ pub fn run(
     // The sampling profiler (`VICTORY_PROFILE`) in release builds too: the
     // diagnostics build changes the very costs it would measure.
     #[cfg(all(windows, not(feature = "diagnostics")))]
-    victory_loader::profile_on_schedule(|| 0);
+    victory_loader::profile_on_schedule(stalled);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -394,6 +394,24 @@ pub fn run(
     victory_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The profiler's phase in release builds: 1 once the title has begun no frame
+/// for 250 ms (a stall, whose stacks are then counted apart), else 0.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn stalled() -> u32 {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let now = victory_hle::frames_begun();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((seen, at)) if seen == now => u32::from(at.elapsed() >= Duration::from_millis(250)),
+        _ => {
+            *last = Some((now, Instant::now()));
+            0
+        }
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

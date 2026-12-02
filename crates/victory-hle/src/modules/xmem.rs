@@ -698,6 +698,46 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's threads waiting for [`PHYSICAL`] in its mapping calls.
+static TITLE_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// [`physical`] for the title's own mapping calls, which the GPU's
+/// page-mapping copies let go first ([`gpu_physical`]): the title stops
+/// while it waits (TB36: 39 calls waited 5.7 s, up to 347 ms for one page,
+/// behind those copies).
+fn title_physical() -> MutexGuard<'static, Physical> {
+    TITLE_WAITING.fetch_add(1, Ordering::AcqRel);
+    let physical = physical();
+    TITLE_WAITING.fetch_sub(1, Ordering::AcqRel);
+    physical
+}
+
+/// [`physical`] for the GPU's page-mapping copies, which take it again
+/// group after group: a title call waiting goes first (the std mutex is not
+/// fair), for at most [`YIELD_MOST`] so the copies are not starved.
+fn gpu_physical() -> MutexGuard<'static, Physical> {
+    if TITLE_WAITING.load(Ordering::Acquire) > 0 {
+        let started = std::time::Instant::now();
+        while TITLE_WAITING.load(Ordering::Acquire) > 0 && started.elapsed() < YIELD_MOST {
+            std::thread::yield_now();
+        }
+    }
+    physical()
+}
+
+const YIELD_MOST: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Diagnostic, while the streaming log is on: a GPU page-mapping copy that
+/// held [`PHYSICAL`] 50 ms or more at once.
+fn held(started: Option<std::time::Instant>, pages: usize) {
+    if let Some(started) = started {
+        let ms = started.elapsed().as_millis();
+        if ms >= 50 {
+            tracing::warn!(ms, pages, "slow mapping hold (GPU page-mapping copy)");
+        }
+    }
+}
+
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
 /// every request, from 24 workers, and used to wait there for the title's
 /// mapping calls (12,000 waits of 1 to 170 ms in a load of 90 s). Written
@@ -1322,7 +1362,28 @@ fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
     let done = f();
     MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    MAPPING[call as usize + 1].fetch_add(ns, Ordering::Relaxed);
+    STEPS.with(|s| s.set({ let mut v = s.get(); v[0] += ns; v }));
+    done
+}
+
+// Diagnostic: this thread's time in the current mapping call by step
+// (system calls, GPU callbacks, shown pages, waiting to change the mapping),
+// logged by [`Costed`] for calls of 100 ms or more.
+thread_local! {
+    static STEPS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Runs `f`, step `i` of [`STEPS`], timing it while the streaming log is on.
+fn step<T>(i: usize, f: impl FnOnce() -> T) -> T {
+    if !super::dstorage::stream_log::on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let done = f();
+    let ns = started.elapsed().as_nanos() as u64;
+    STEPS.with(|s| s.set({ let mut v = s.get(); v[i] += ns; v }));
     done
 }
 
@@ -1336,13 +1397,29 @@ struct Costed {
 
 impl Costed {
     fn begin(pages: Option<usize>) -> Option<Costed> {
-        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
+        super::dstorage::stream_log::on().then(|| {
+            STEPS.with(|s| s.set([0; 4]));
+            Costed { started: std::time::Instant::now(), pages, waited: 0 }
+        })
     }
 }
 
 impl Drop for Costed {
     fn drop(&mut self) {
         let ns = self.started.elapsed().as_nanos() as u64;
+        if ns >= 100_000_000 {
+            let [sys, gpu, shown, remap] = STEPS.with(|s| s.get()).map(|n| n / 1_000_000);
+            tracing::warn!(
+                ms = ns / 1_000_000,
+                pages = ?self.pages,
+                lock_wait_ms = self.waited / 1_000_000,
+                sys_ms = sys,
+                gpu_callbacks_ms = gpu,
+                shown_ms = shown,
+                remap_wait_ms = remap,
+                "slow mapping call"
+            );
+        }
         let Some(pages) = self.pages else {
             MAPPING[5].fetch_add(1, Ordering::Relaxed);
             MAPPING[6].fetch_add(ns, Ordering::Relaxed);
@@ -1520,7 +1597,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = title_physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1528,7 +1605,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = step(3, victory_gpu::title_memory_remapping);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1610,23 +1687,28 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = gpu_physical();
+    let hold = super::dstorage::stream_log::on().then(std::time::Instant::now);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = step(3, victory_gpu::title_memory_remapping);
     unmap(&mut physical, to, len);
+    let mut ok = true;
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
         }
         let at = from + k;
         let Some(slice) = physical.slice_at(at) else {
-            return false;
+            ok = false;
+            break;
         };
         if !map(&mut physical, to + k, PAGE, slice) {
-            return false;
+            ok = false;
+            break;
         }
     }
-    true
+    held(hold, len / PAGE);
+    ok
 }
 
 /// [`map_alias`] of many ranges, in order.
@@ -1650,7 +1732,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let mut physical = physical();
+        let mut physical = gpu_physical();
+        let hold = super::dstorage::stream_log::on().then(std::time::Instant::now);
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1665,8 +1748,10 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = step(3, victory_gpu::title_memory_remapping);
+        let pages = ops.len();
         ok &= change(&mut physical, ops);
+        held(hold, pages);
     }
     ok
 }
@@ -1680,7 +1765,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
+        let mut physical = title_physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -1703,7 +1788,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = step(3, victory_gpu::title_memory_remapping);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2062,11 +2147,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    step(2, || shown_mut().note(base, len, &slice));
     // New contents, read-write: the GPU side's copies no longer guard it.
-    victory_gpu::title_memory_remapped(base, len);
+    step(1, || victory_gpu::title_memory_remapped(base, len));
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    step(1, || victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64));
     physical.views.insert(base, (len, slice));
     true
 }
@@ -2211,12 +2296,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        step(2, || shown_mut().forget(at, size, &slice));
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
-            victory_gpu::title_memory_splitting(at, size);
+            step(1, || victory_gpu::title_memory_splitting(at, size));
         }
-        victory_gpu::title_memory_unmapping(at, size);
+        step(1, || victory_gpu::title_memory_unmapping(at, size));
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(

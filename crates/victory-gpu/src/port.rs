@@ -116,6 +116,27 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| (end <= LOW || all()) && len > 0)
 }
 
+/// Clamps a loose window `[win_start, win_start + win_len)` to the mapped
+/// section stretch containing `[req_start, req_end)` when the rounded window
+/// crossed into a hole or scattered page, while `[req_start, req_end)` itself
+/// is one contiguous stretch (`Cover::Run`).
+pub(crate) fn clamp_window_to_stretch(win_start: u64, win_len: u64, req_start: u64, req_end: u64) -> Option<(u64, u64)> {
+    let req_len = req_end.saturating_sub(req_start).max(1);
+    let a = req_start & !(K64 - 1);
+    let e = req_start.checked_add(req_len)?.next_multiple_of(K64);
+    let (s_first, s_bytes, _, _) = stretch(a as usize, (e - a) as usize)?;
+    let s_start = s_first as u64;
+    let s_end = s_start.checked_add(s_bytes as u64)?;
+    let win_end = win_start.checked_add(win_len)?;
+    let c_start = win_start.max(s_start);
+    let c_end = win_end.min(s_end);
+    if c_start <= req_start && req_end <= c_end && c_end > c_start && (c_start != win_start || c_end != win_end) {
+        Some((c_start, c_end - c_start))
+    } else {
+        None
+    }
+}
+
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
@@ -188,9 +209,20 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         bytes = LOW.saturating_sub(first);
     }
     if bytes > MOST {
-        // Only what was asked for.
-        offset += at - first;
-        (first, bytes) = (at, end - at);
+        // TB65: open a 64 MiB aligned slice around `[at, end)` within the
+        // stretch so neighboring buffers share one heap instead of opening
+        // one 64 KiB heap per small buffer.
+        const SLICE: u64 = 64 << 20;
+        let stretch_end = first + bytes;
+        let slice_start = (at & !(SLICE - 1)).max(first);
+        let slice_end = (end.next_multiple_of(SLICE)).min(stretch_end);
+        let (s_first, s_bytes) = if slice_end - slice_start <= MOST {
+            (slice_start, slice_end - slice_start)
+        } else {
+            (at, end - at)
+        };
+        offset += s_first - first;
+        (first, bytes) = (s_first, s_bytes);
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
@@ -405,5 +437,30 @@ mod tests {
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn tb65_clamp_window_to_stretch_recovers_hole_and_scattered() {
+        const BASE: usize = 0x5_8000_0000;
+        const SEC: usize = 0x7777;
+        const K: usize = 64 << 10;
+        // 3 contiguous pages at BASE..BASE+3K (section offset 0..3K),
+        // then 1 scattered page at BASE+3K..BASE+4K (section offset 10K..11K),
+        // then a hole at BASE+4K..BASE+8K.
+        crate::inplace::title_memory_view(BASE, 3 * K, SEC, 0);
+        crate::inplace::title_memory_view(BASE + 3 * K, K, SEC, (10 * K) as u64);
+        // A 512 KiB window [BASE, BASE+8K) fails stretch() due to Scattered+Holes.
+        assert!(stretch(BASE, 8 * K).is_none());
+        // A sized 16 KiB request at BASE+K+0x100 lies inside the 3K stretch: clamp recovers [BASE, BASE+3K).
+        let req_start = (BASE + K + 0x100) as u64;
+        let req_end = req_start + 16_384;
+        let clamped = clamp_window_to_stretch(BASE as u64, (8 * K) as u64, req_start, req_end);
+        assert_eq!(clamped, Some((BASE as u64, (3 * K) as u64)));
+        assert!(stretch(BASE, 3 * K).is_some());
+        // A request straddling the scattered boundary cannot be clamped and returns None.
+        let cross_start = (BASE + 3 * K - 64) as u64;
+        let cross_end = (BASE + 3 * K + 64) as u64;
+        assert_eq!(clamp_window_to_stretch(BASE as u64, (8 * K) as u64, cross_start, cross_end), None);
+        crate::inplace::views_gone(BASE, 8 * K);
     }
 }

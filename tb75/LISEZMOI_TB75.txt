@@ -1,0 +1,36 @@
+﻿VICTORESQUE TB75 (2026-12-02)
+=============================
+
+Version : TB75c (exe SHA-256 6BB74677169CFF9D45D6429EFC364422C0FAC5EDEFCED59368788482DA368902).
+Contenu moteur : TB53 + éviction VRAM des textures inactives (TB70) + gains CPU TB59/TB60/TB65
++ détuilage des textures sur la carte (GPU_DETILE) + petites textures à 4 Kio (TB64/TB66)
++ touche B (forcer le mode voiture ; N = à pied).
+Source : branche tb75 du dépôt.
+
+Mesures (Ryzen 5 5500, RX 9060 8 Go, 16 Go, run 20261202-223133, 32 min) :
+  VRAM presque dans le budget (+0,1 Go au lieu de +0,7 Go avec TB53), 0 crash.
+  12,7 FPS natifs dans le monde (TB53 : 15,4) : ressenti meilleur, moins de textures refusées.
+
+CONTENU
+-------
+- victory.exe (TB75c), VIctory.ps1, VIctory Launcher.cmd.
+- victory.ini : réglages de la run, Extra compris :
+  VICTORY_WINDOW_KB=512;VICTORY_WINDOW_TAILS=1;VICTORY_SCRATCH_SPARE_MB=512;VICTORY_LIST_IDLE_MOST=2048;VICTORY_CARD_WINDOW_IDLE_MS=30000;VICTORY_TABLE_CACHE=0;VICTORY_SLOT_EVICT=1;VICTORY_SLOT_EVICT_PERCENT=60;VICTORY_SLOT_EVICT_LOW_PERCENT=50;VICTORY_STAGE_POOL_MB=64;VICTORY_CARD_WINDOW_UPLOAD_MB=256;VICTORY_BUDGET_PACK=1;VICTORY_COMPARE_PIECES=1;VICTORY_GPU_DETILE=1
+  GameDir est un exemple : mettre le dossier de ses fichiers du jeu.
+- victory.ini.profil-fixe, D3D12\D3D12Core.dll, fidelityfx\ (DLL AMD FSR 4).
+- Aucune sauvegarde, aucun cache, aucun fichier du jeu.
+
+LANCER
+------
+Double-cliquer sur « VIctory Launcher.cmd ».
+
+OPTIONS UTILES (dans Extra)
+---------------------------
+- VICTORY_CLOSED_PLAN=0 : coupe la préparation des listes de TB65 (en test : cause possible de la baisse de FPS).
+- VICTORY_GPU_DETILE=0 : détuilage sur le CPU comme avant.
+- VICTORY_POOL_SMALL=0 : coupe les petites textures à 4 Kio.
+- Ne pas mettre VICTORY_FETCH_CHECK=0 (protection contre des données corrompues).
+
+TOUCHES VOITURE (clavier/souris)
+--------------------------------
+Le moteur devine le mode voiture avec F. S'il se trompe : N = à pied, B = en voiture.

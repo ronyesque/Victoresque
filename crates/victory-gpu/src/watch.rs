@@ -855,7 +855,17 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // `ask_once` already owns this submission's journal snapshot. Let
+    // `writes` handle any range it missed, without rebuilding the batch.
+    if ranges.len() < 2 || asking_stands() {
+        return;
+    }
     ask_ahead_held(ranges, false);
+}
+
+/// Whether the submission's `ask_once` snapshot already takes precedence.
+pub(crate) fn asking_stands() -> bool {
+    journal().kept
 }
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
@@ -1379,10 +1389,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         (next_asking(), held.range(first, last))
     };
     if let Some(known) = ahead(&journal()) {
+        crate::phase2_prof::inc(crate::phase2_prof::c::W_AHEAD);
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        crate::phase2_prof::inc(crate::phase2_prof::c::W_PUBLISHED);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1394,12 +1406,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // caller does not ask the guards (textures, which then guard by a way of
     // their own): no kernel call, ~300 a frame (run guard-2).
     if !guarded && refused_as_view(start, end) {
+        crate::phase2_prof::inc(crate::phase2_prof::c::W_VIEW);
         return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
-    let _range = Asking::hold(first, last);
+    let _range = {
+        let _p2 = crate::phase2_prof::span(crate::phase2_prof::t::W_HOLD);
+        Asking::hold(first, last)
+    };
     if let Some(known) = ahead(&journal()) {
+        crate::phase2_prof::inc(crate::phase2_prof::c::W_AHEAD_HELD);
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1411,7 +1428,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let kernel = if refused {
+        None
+    } else {
+        crate::phase2_prof::inc(crate::phase2_prof::c::W_KERNEL_N);
+        let _p2 = crate::phase2_prof::span(crate::phase2_prof::t::W_KERNEL);
+        kernel_written(first, last)
+    };
+    let pages = match kernel {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -1420,6 +1444,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
+            crate::phase2_prof::inc(crate::phase2_prof::c::W_GUARD_N);
+            let _p2 = crate::phase2_prof::span(crate::phase2_prof::t::W_GUARD);
             let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             if written.is_none() && viewed {
                 // Not a view after all (other memory there now): forgotten as
@@ -1448,6 +1474,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         // Nothing to note: the others may go on reading.
         return Some(fresh());
     }
+    let _p2_note = crate::phase2_prof::span(crate::phase2_prof::t::W_NOTE);
     let answer = if port_journal() {
         // Renderer port #7: shared, the range's parts held for writing (the
         // range is held too: no other asking notes any of it meanwhile).
@@ -1482,7 +1509,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, all_copied: bool) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1497,7 +1524,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
+    (ranged != 0 || all_copied || taken.iter().all(|&at| at != 0))
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 

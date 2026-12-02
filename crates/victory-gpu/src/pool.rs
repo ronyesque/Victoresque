@@ -483,6 +483,10 @@ impl<B: Clone> Pool<B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(b.size)) {
                     spare += 1;
                     if spare > most {
+                        #[cfg(feature = "diagnostics")]
+                        if self.unit == 0 {
+                            TEXTURE_HEAP_BYTES_RELEASED.fetch_add(block.as_ref().unwrap().size, Ordering::Relaxed);
+                        }
                         *block = None;
                     }
                 }
@@ -559,6 +563,7 @@ fn staging_nonlocal_cap_bytes(shared_budget: u64) -> u64 {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     if let Some(bytes) = *OVERRIDE.get_or_init(|| {
         crate::residency::env_override_u64("VICTORY_STAGING_MAX_MB")
+            .or_else(|| crate::residency::env_override_u64("VICTORY_STAGE_POOL_MB"))
             .filter(|&mb| mb > 0)
             .map(|mb| mb << 20)
     }) {
@@ -642,6 +647,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    #[cfg(feature = "diagnostics")]
+    small: Option<SmallTextureCharge>,
 }
 
 struct Methods([*const (); 3]);
@@ -678,15 +685,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
+            #[cfg(feature = "diagnostics")]
+            if let Some(charge) = gone.small {
+                note_small_texture(charge, false);
+            }
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
     }
 }
 
-/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (`VICTORY_POOL_SMALL=1`; otherwise
-/// at multiples of 64 KiB, as every other texture).
+/// The RX 9060 can use 4 KiB offsets for the test-covered layouts below.
+/// `VICTORY_POOL_SMALL=0` keeps the standard placement.
 ///
 /// The two device losses of the night of 2026-11-25 with the pool in the
 /// report (runs steps-ab2 and start-3) faulted in the same kind of texture:
@@ -697,13 +707,227 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// first level of 32 KiB from there ends 0x2000 past the piece. Why the card
 /// faulted there is not proven; textures at 64 KiB multiples have none of
 /// that, for some memory (at most 60 KiB a small texture).
-fn small_placement() -> bool {
+fn small_placement(device: &ID3D12Device) -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    static RX9060: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: plain queries for the adapter that owns the pooled resources.
+    if !*RX9060.get_or_init(|| unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| (d.VendorId, d.DeviceId) == (0x1002, 0x7590))
+    }) {
+        return false;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+}
+
+const SMALL_ALIGNMENT: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+const DEFAULT_ALIGNMENT: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+
+// Exact RX 9060 layouts from the TB64 census. Each entry is exercised by
+// the hardware test at all 15 offsets, with copies and SRVs for every mip.
+// (DXGI format, width, height, mip count, allocation size in KiB).
+const TB66_TEXTURES: &[(i32, u32, u32, u16, u64)] = &[
+    // RGBA16F
+    (10, 16, 4, 1, 4),
+    (10, 16, 5, 1, 4),
+    (10, 16, 6, 1, 4),
+    (10, 16, 7, 1, 4),
+    (10, 16, 8, 1, 4),
+    (10, 16, 9, 1, 4),
+    (10, 16, 10, 1, 4),
+    // RGBA8, RGBA8 sRGB, R32 float
+    (28, 1, 1, 1, 4),
+    (28, 4, 4, 1, 4),
+    (28, 16, 8, 1, 4),
+    (28, 16, 16, 1, 4),
+    (28, 32, 1, 1, 4),
+    (28, 32, 32, 1, 4),
+    (29, 16, 16, 1, 4),
+    (29, 32, 32, 1, 4),
+    (41, 1, 1, 1, 4),
+    // BC1 and BC1 sRGB. 256x256 with 7 mips saves nothing and stays out.
+    (71, 4, 4, 1, 4),
+    (71, 32, 64, 4, 4),
+    (71, 64, 32, 4, 4),
+    (71, 64, 64, 5, 4),
+    (71, 64, 128, 5, 8),
+    (71, 128, 128, 6, 12),
+    (71, 128, 256, 6, 28),
+    (71, 256, 256, 2, 40),
+    (72, 4, 4, 1, 4),
+    (72, 8, 4, 1, 4),
+    (72, 32, 64, 4, 4),
+    (72, 64, 32, 4, 4),
+    (72, 64, 64, 5, 4),
+    (72, 128, 128, 6, 12),
+    // BC3, BC3 sRGB, BC4, BC5, BC5 signed, BGRA8
+    (77, 32, 32, 1, 4),
+    (77, 32, 32, 4, 4),
+    (77, 64, 64, 1, 4),
+    (77, 64, 64, 5, 8),
+    (78, 32, 32, 4, 4),
+    (78, 64, 64, 5, 8),
+    (80, 64, 64, 5, 4),
+    (83, 32, 32, 4, 4),
+    (84, 32, 32, 4, 4),
+    (87, 256, 16, 1, 16),
+    // BC7 and BC7 sRGB
+    (98, 32, 16, 3, 4),
+    (98, 32, 32, 4, 4),
+    (98, 64, 64, 5, 8),
+    (98, 128, 128, 6, 24),
+    (98, 128, 128, 8, 24),
+    (98, 512, 32, 4, 24),
+    (99, 32, 32, 4, 4),
+    (99, 128, 128, 6, 24),
+];
+
+fn tested_small_size(d: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let tested_layout = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1
+        && d.SampleDesc.Quality == 0
+        && d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && d.Flags == D3D12_RESOURCE_FLAG_NONE;
+    if !tested_layout {
+        return None;
+    }
+    let tb64 = if d.MipLevels == 1 && d.Width == u64::from(d.Height) {
+        match (d.Format, d.Width) {
+            (DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB, w) => match w {
+                16 | 32 | 64 => Some(4 << 10),
+                128 => Some(8 << 10),
+                256 => Some(32 << 10),
+                _ => None,
+            },
+            (DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB, w) => match w {
+                16 | 32 | 64 => Some(4 << 10),
+                128 => Some(16 << 10),
+                _ => None,
+            },
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, w) => match w {
+                16 => Some(4 << 10),
+                32 => Some(8 << 10),
+                64 => Some(32 << 10),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if tb64.is_some() {
+        return tb64;
+    }
+    let width = u32::try_from(d.Width).ok()?;
+    let key = (d.Format.0, width, d.Height, d.MipLevels);
+    let layout = TB66_TEXTURES.binary_search_by_key(&key, |&(f, w, h, levels, _)| (f, w, h, levels)).ok()?;
+    Some(TB66_TEXTURES[layout].4 << 10)
+}
+
+fn small_allocation(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_ALLOCATION_INFO> {
+    d.Alignment = SMALL_ALIGNMENT;
+    // SAFETY: plain query. UINT64_MAX denotes a refused description.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    (info.Alignment == SMALL_ALIGNMENT
+        && info.SizeInBytes != 0
+        && info.SizeInBytes != u64::MAX
+        && info.SizeInBytes.is_multiple_of(SMALL_ALIGNMENT))
+        .then_some(info)
+}
+
+#[cfg(test)]
+#[path = "pool/tb64.rs"]
+mod tb64;
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+struct SmallTextureCharge {
+    shape: [u64; 9],
+    counts: [u64; 6],
+}
+
+#[cfg(feature = "diagnostics")]
+static SMALL_QUERIES: Mutex<BTreeMap<[u64; 9], Option<u64>>> = Mutex::new(BTreeMap::new());
+#[cfg(feature = "diagnostics")]
+static SMALL_LIVE: Mutex<BTreeMap<[u64; 9], [u64; 6]>> = Mutex::new(BTreeMap::new());
+#[cfg(feature = "diagnostics")]
+static SMALL_CREATE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+pub(crate) static TEXTURE_HEAP_BYTES_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn small_texture_charge(device: &ID3D12Device, d: D3D12_RESOURCE_DESC, actual: u64) -> Option<SmallTextureCharge> {
+    if actual > DEFAULT_ALIGNMENT {
+        return None;
+    }
+    let shape = [d.Format.0 as u64, d.Dimension.0 as u64, d.Width, u64::from(d.Height),
+        u64::from(d.DepthOrArraySize), u64::from(d.MipLevels), d.Flags.0 as u64,
+        u64::from(d.SampleDesc.Count) << 32 | u64::from(d.SampleDesc.Quality), d.Layout.0 as u64];
+    let default = if d.Alignment == SMALL_ALIGNMENT {
+        let mut default = d;
+        default.Alignment = 0;
+        // SAFETY: plain query of the same description at default alignment.
+        unsafe { device.GetResourceAllocationInfo(0, &[default]) }.SizeInBytes
+    } else {
+        actual
+    };
+    if default > DEFAULT_ALIGNMENT || default == 0 {
+        return None;
+    }
+    let small = *lock(&SMALL_QUERIES).entry(shape).or_insert_with(|| {
+        small_allocation(device, d).map(|info| info.SizeInBytes)
+    });
+    Some(SmallTextureCharge {
+        shape,
+        counts: [1, default, small.unwrap_or(default), default.saturating_sub(actual),
+            u64::from(small.is_none()), if tested_small_size(&d) == small { default.saturating_sub(small.unwrap_or(default)) } else { 0 }],
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_small_texture(charge: SmallTextureCharge, add: bool) {
+    let mut live = lock(&SMALL_LIVE);
+    let numbers = live.entry(charge.shape).or_default();
+    for (number, count) in numbers.iter_mut().zip(charge.counts) {
+        if add { *number += count; } else { *number -= count; }
+    }
+    if numbers[0] == 0 {
+        live.remove(&charge.shape);
+    }
+}
+
+/// Per (DXGI format, dimension), plus the 24 most numerous exact shapes.
+/// Values are [copies, default bytes, queried bytes, saved bytes, refused queries,
+/// potential bytes saved for covered shapes]. Queried bytes include defaults
+/// for refused layouts. A placed allocation saving need not free a whole heap.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn small_texture_census() -> (Vec<([u64; 2], [u64; 6])>, Vec<([u64; 9], [u64; 6])>, u64) {
+    let mut formats = BTreeMap::<[u64; 2], [u64; 6]>::new();
+    let mut shapes: Vec<_> = lock(&SMALL_LIVE).iter().map(|(key, value)| (*key, *value)).collect();
+    for (key, counts) in &shapes {
+        let sum = formats.entry([key[0], key[1]]).or_default();
+        for (total, count) in sum.iter_mut().zip(counts) { *total += count; }
+    }
+    shapes.sort_unstable_by_key(|(_, counts)| std::cmp::Reverse(counts[0]));
+    shapes.truncate(24);
+    (formats.into_iter().collect(), shapes, SMALL_CREATE_REFUSALS.load(Ordering::Relaxed))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe_small_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // A speculative alignment query can itself emit a D3D12 validation
+    // error. Keep it out of captures that diagnose an invalid command list.
+    *ON.get_or_init(|| !crate::switch::on("VICTORY_D3D12_DEBUG"))
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -841,9 +1065,15 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, #[cfg(feature = "diagnostics")] small: Option<SmallTextureCharge>) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    #[cfg(feature = "diagnostics")]
+    if let Some(charge) = small { note_small_texture(charge, true); }
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0, references: AtomicU32::new(1), piece,
+        #[cfg(feature = "diagnostics")]
+        small,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -873,14 +1103,26 @@ pub(crate) unsafe fn texture(
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
     // each otherwise.
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    let mut default = unsafe { *desc };
+    default.Alignment = 0;
+    let small = tested_small_size(&default)
+        .filter(|&bytes| bytes < DEFAULT_ALIGNMENT && small_placement(device))
+        .and_then(|bytes| small_allocation(device, default).filter(|info| info.SizeInBytes == bytes));
+    if let Some(info) = small {
+        let mut d = default;
+        d.Alignment = SMALL_ALIGNMENT;
+        if let Some(texture) = place_texture(device, d, state, info) {
+            return Some(texture);
+        }
     }
+    // SAFETY: plain query for the default placement.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[default]) };
+    place_texture(device, default, state, info)
+}
+
+fn place_texture(
+    device: &ID3D12Device, d: D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, info: D3D12_RESOURCE_ALLOCATION_INFO,
+) -> Option<ID3D12Resource> {
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -912,7 +1154,9 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, #[cfg(feature = "diagnostics")] {
+                probe_small_textures().then(|| small_texture_charge(device, d, piece.len)).flatten()
+            });
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -936,7 +1180,12 @@ pub(crate) unsafe fn texture(
             }
             Some(made)
         }
-        _ => {
+        (result, _) => {
+            if d.Alignment == SMALL_ALIGNMENT {
+                #[cfg(feature = "diagnostics")]
+                SMALL_CREATE_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(?result, format = d.Format.0, width = d.Width, "4 KiB texture placement refused; retrying at default alignment");
+            }
             lock(&TEXTURES).give(piece, now());
             None
         }

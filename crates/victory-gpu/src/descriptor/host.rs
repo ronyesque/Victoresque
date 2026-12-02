@@ -319,6 +319,8 @@ pub(crate) struct HostHeap {
     /// Raw COM pointer mirror of `kept` for lock-free same-resource fast-path
     /// on exclusively-owned dynamic slots (`index >= self.count`).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// TB70 (patches 0009-0012): parked bindless slots (empty when feedback is off).
+    parked: Box<[std::sync::atomic::AtomicBool]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<DynamicSlots>,
@@ -1223,6 +1225,27 @@ pub(crate) struct TextureRecheck {
     pub(crate) changed_in_place: bool,
 }
 
+/// Pre-fetched due slot metadata carried out of `TextureQueue::due_census` so
+/// `heap_textures` avoids per-slot `texture_slot_checked` and `texture_slot_mapped`
+/// mutex acquisitions (~20k locks/frame eliminated).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextureDueSlot {
+    pub(crate) index: u32,
+    pub(crate) write: u64,
+    pub(crate) mapped: u64,
+    pub(crate) checked: Option<TextureRecheck>,
+}
+
+/// Batched queue mutation applied under a single `HostHeap::textures` lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TextureSlotUpdate {
+    Done(u32, u64),
+    Partly(u32, u64, u64, u64),
+    Recheck(u32, u64, u64, TextureRecheck),
+    Later(u32, u64, u64, u64),
+    Held(u32, u64, u64),
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1279,6 +1302,16 @@ impl Queued {
     fn may(&self, slot: u32) -> bool {
         let word = self.0.get(slot as usize / 64);
         word.is_none_or(|w| w.load(std::sync::atomic::Ordering::SeqCst) >> (slot % 64) & 1 != 0)
+    }
+
+    /// Whether `slot` is known to be present in the queue bitset (strictly false
+    /// when out of range). Safe for the `seen == true` lock-free fast path in
+    /// `HostHeap::queue_texture`.
+    #[inline]
+    fn is_set(&self, slot: u32) -> bool {
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|w| (w.load(std::sync::atomic::Ordering::Acquire) >> (slot % 64)) & 1 != 0)
     }
 }
 
@@ -1957,6 +1990,7 @@ pub(crate) fn probe_view_limit() {
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
+        let _ = crate::feedback::on();
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
 }
@@ -2124,6 +2158,9 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            parked: (0..if sampler || !crate::feedback::on() { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
             next: Mutex::new(DynamicSlots { cursor: 0, taken: DynamicBits::new(extra as usize), replays: Vec::new() }),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2154,6 +2191,10 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        if !sampler && crate::feedback::on() && size >= 2 {
+            // TB70 (patch 0009): install feedback raw UAV at `null_slot - 1`.
+            crate::feedback::install_uav(&host.device, h.at(size - 2));
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -2285,6 +2326,109 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// Rich version of [`HostHeap::texture_slots_due`]: returns pre-fetched
+    /// `mapped` and `checked` metadata per due slot so `heap_textures` skips
+    /// per-slot mutex locks.
+    pub(crate) fn texture_slots_due_rich(&self, frame: u64, max: usize) -> (Vec<TextureDueSlot>, [u64; 5]) {
+        type DueRich = [Vec<(u64, TextureDueSlot)>; 2];
+        thread_local! {
+            static DUE_RICH: std::cell::RefCell<DueRich> = std::cell::RefCell::default();
+        }
+        DUE_RICH.with_borrow_mut(|due| {
+            let census = {
+                let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                due[0].clear();
+                due[1].clear();
+                let mut c = [textures.slots.len() as u64, 0, 0, 0, 0];
+                for (&index, w) in &textures.slots {
+                    if w.mapped > 0 {
+                        c[3] += 1;
+                    } else if w.looks > 0 {
+                        c[2] += 1;
+                    }
+                    if w.due <= frame {
+                        c[1] += 1;
+                        c[4] = c[4].max(frame.saturating_sub(w.written));
+                        if max != 0 {
+                            let checked = (w.checked.fingerprint != 0).then_some(w.checked);
+                            due[usize::from(w.looks == 0 && w.mapped == 0)].push((
+                                w.written,
+                                TextureDueSlot { index, write: w.write, mapped: w.mapped, checked },
+                            ));
+                        }
+                    }
+                }
+                c
+            };
+            if max == 0 {
+                return (Vec::new(), census);
+            }
+            let [again, fresh] = due;
+            let newest_first = |a: &(u64, TextureDueSlot), b: &(u64, TextureDueSlot)| b.1.write.cmp(&a.1.write);
+            again.sort_unstable_by(newest_first);
+            fresh.sort_unstable_by(newest_first);
+            let mut order: Vec<TextureDueSlot> = Vec::with_capacity(max.min(again.len() + fresh.len()));
+            let (mut a_new, mut a_old) = (0, again.len());
+            let (mut f_new, mut f_old) = (0, fresh.len());
+            let mut a_take_new = true;
+            let mut f_take_new = true;
+            while order.len() < max && (a_new < a_old || f_new < f_old) {
+                if a_new < a_old {
+                    let item = if a_take_new {
+                        let v = again[a_new].1;
+                        a_new += 1;
+                        v
+                    } else {
+                        a_old -= 1;
+                        again[a_old].1
+                    };
+                    a_take_new = !a_take_new;
+                    order.push(item);
+                }
+                if order.len() < max && f_new < f_old {
+                    let item = if f_take_new {
+                        let v = fresh[f_new].1;
+                        f_new += 1;
+                        v
+                    } else {
+                        f_old -= 1;
+                        fresh[f_old].1
+                    };
+                    f_take_new = !f_take_new;
+                    order.push(item);
+                }
+            }
+            for list in due.iter_mut() {
+                if list.capacity() > 4 * list.len().max(4096) {
+                    *list = Vec::new();
+                }
+            }
+            (order, census)
+        })
+    }
+
+    /// Applies a batch of slot updates under a single `self.textures` lock.
+    pub(crate) fn texture_slots_apply(&self, updates: &mut Vec<TextureSlotUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for u in updates.drain(..) {
+            match u {
+                TextureSlotUpdate::Done(index, write) => textures.done(index, write),
+                TextureSlotUpdate::Partly(index, write, due, mapped) => textures.partly(index, write, due, mapped),
+                TextureSlotUpdate::Recheck(index, write, due, checked) => textures.recheck(index, write, due, checked),
+                TextureSlotUpdate::Later(index, write, frame, most) => textures.later(index, write, frame, most),
+                TextureSlotUpdate::Held(index, write, due) => textures.hold(index, write, due),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_written(&self, index: u32, frame: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).written(index, frame, frame, false);
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3132,10 +3276,83 @@ impl HostHeap {
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// TB70 (patches 0006 + 0009): returns every slot in this heap holding a
+    /// resource in `raws`, as `(index, raw, tabled_ok, seen_lately, fb_idle)`.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+        fb_cutoff: Option<u64>,
+    ) -> Vec<(u32, usize, bool, bool, bool)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut out = Vec::new();
+        for (i, atom) in self.kept_raw.iter().enumerate() {
+            let raw = atom.load(Relaxed);
+            if raw == 0 || !raws.contains(&raw) {
+                continue;
+            }
+            let idx = i as u32;
+            let in_title = idx < self.count && !self.sampler;
+            let tabled_ok = in_title && self.tabled_lately(idx, frame);
+            let lately = in_title && crate::evict::seen_since(self.tabled_stamp(idx), cutoff, frame);
+            let fb_idle = in_title
+                && !tabled_ok
+                && fb_cutoff.is_some_and(|fc| crate::feedback::slot_idle(idx, fc, frame));
+            out.push((idx, raw, tabled_ok, lately, fb_idle));
+        }
+        out
+    }
+
+    /// TB70: nulls title slot `index` if it still holds `expected_raw`, dropping
+    /// its COM ref and optionally parking it (bindless feedback eviction).
+    pub(crate) fn reset_evicted_slot(&self, index: u32, expected_raw: usize, park: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= self.count || self.sampler {
+            return false;
+        }
+        let _made = self.made.lock(index);
+        if self.kept_raw[index as usize].load(Relaxed) != expected_raw {
+            return false;
+        }
+        if park
+            && let Some(p) = self.parked.get(index as usize)
+        {
+            p.store(true, Relaxed);
+        }
+        self.unmake(index);
+        true
+    }
+
+    /// TB70 (patch 0009): unparks a bindless slot read by a shader and queues it
+    /// for immediate re-upload.
+    pub(crate) fn unpark_slot(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(p) = self.parked.get(index as usize) else {
+            return false;
+        };
+        if !p.swap(false, Relaxed) {
+            return false;
+        }
+        let frame = crate::frame::current();
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.written(index, frame, 0, false);
+        true
+    }
+
     /// The queue's part of a write of title slot `index` in `frame`:
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        if let Some(p) = self.parked.get(index as usize)
+            && p.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            if texture && seen {
+                // TB70 (patches 0011+0012): parked bindless slot with unchanged view stays parked.
+                return;
+            }
+            p.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -3151,6 +3368,13 @@ impl HostHeap {
         if texture && read_now {
             // Out of the queue as the draw's table read takes it out.
             self.take_out_tabled(index, false);
+            return;
+        }
+        // Fast path: when `seen == true` (read/mirrored, not rewritten) and
+        // `index` is already in the queue bitset, `TextureQueue::written` would
+        // be a pure no-op (`if seen && self.slots.contains_key(&index) { return; }`).
+        // Skipping `self.textures.lock()` eliminates 19% of process mutex contention.
+        if texture && !read_now && seen && self.queued.is_set(index) {
             return;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
@@ -7434,7 +7658,34 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<RecordWordsHash>>,
+}
+
+/// The hash of [`ListViews::made`]: its keys are record words, hashed as a
+/// length then 12 bytes, which [`crate::host::AddressHash`] takes one byte a
+/// round (13 dependent multiplies a lookup). The same round, eight bytes at
+/// a time: 3 (TB45).
+#[derive(Default)]
+pub(crate) struct RecordWordsHash(u64);
+
+impl std::hash::Hasher for RecordWordsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        let h = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
 }
 
 impl ListViews {
@@ -7519,4 +7770,721 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// TB45 : micro-banc du chemin miss de `crate::draw::State::tables`
+/// (`make_listed_into` slot par slot, `CopyBatch`, flush, `slots_tabled`)
+/// sur des listes synthétiques aux tailles relevées en jeu (PHASE2_TBLN du
+/// replay A2 : ~8,2 vues listées par table manquée), et égalité octet par
+/// octet des tables produites par l'ancien (TB44) et le nouveau chemin.
+#[cfg(test)]
+mod tb45_tables_bench {
+    use super::*;
+    use victory_shader::native::ResourceType;
+
+    const RECORDING: u64 = 0x7b45_0001;
+    const RECORDS: usize = 512;
+    /// Tailles de tables (moyenne 8,3 slots).
+    const SIZES: [u32; 7] = [2, 4, 8, 8, 8, 12, 16];
+
+    /// L'état TB44 de `HostHeap::make_listed_into` et de `CopyBatch::flush`, gardé tel quel
+    /// pour comparer les tables produites et les temps.
+    impl HostHeap {
+    #[allow(clippy::too_many_arguments)]
+    fn make_listed_into_tb44(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        epoch: u64,
+        tested_depth: usize,
+        kind_override: Option<victory_shader::native::ResourceType>,
+        is_selected: bool,
+        batch: &mut CopyBatch,
+    ) -> Option<(Listed, Option<View>)> {
+        if self.sampler {
+            return None;
+        }
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            if views.recording != recording {
+                views.recording = recording;
+                views.made.clear();
+            }
+            let (v_start, v_step) = (views.start, views.step);
+            let slot_handle = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: v_start + at as usize * v_step,
+            };
+            let twins = self.twins.get(index as usize).is_some();
+            let made: &ListView = if let Some(existing) = views.made.get(&words) {
+                existing
+            } else {
+                let view = crate::descriptor::view_at(words[1], words[2])?;
+                let at = 2 * views.made.len() as u32;
+                if at >= ListViews::SLOTS {
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTVIEWS_FULL);
+                    return None;
+                }
+                if let View::Constant(address, size) = view {
+                    if !crate::port_cbv::on() {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
+                        return None;
+                    }
+                    if !crate::port_cbv::in_place_on() {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PLACE_OFF);
+                        return None;
+                    }
+                    if !twins {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NO_TWINS);
+                        return None;
+                    }
+                    let smode = crate::port_cbv::shadow_mode();
+                    let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_FIND_NONE);
+                        return None;
+                    };
+                    let direct_kind = if shadow.in_place() {
+                        1u8
+                    } else if shadow.carded()
+                        && (smode == 1
+                            || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size))))
+                    {
+                        2u8
+                    } else {
+                        if smode == 0 {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_INPLACE_SM0);
+                        } else if !shadow.carded() {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_NOT_CARDED);
+                        } else if shadow.is_gpu_written_in(address, u64::from(size)) {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_GPU_WRITTEN);
+                        } else {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_WRITES_PENDING);
+                        }
+                        return None;
+                    };
+                    let offset = shadow.offset(address);
+                    let width = shadow.width();
+                    if offset >= width || !crate::port_cbv::raw_ok(offset) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                        return None;
+                    }
+                    let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+                    if bytes == 0 {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
+                        return None;
+                    }
+                    let host = host()?;
+                    let gpu = shadow.gpu(address);
+                    let cbv_size = if gpu.is_multiple_of(256) {
+                        constant_bytes(size).min(((width - offset) & !255) as u32)
+                    } else {
+                        0
+                    };
+                    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: offset / 4,
+                                NumElements: (bytes / 4) as u32,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    // SAFETY: slots in this thread's ListViews heap; live shadow buffer.
+                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_CBV);
+                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_CREATE_SRV);
+                    unsafe {
+                        if cbv_size > 0 {
+                            let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                                BufferLocation: gpu,
+                                SizeInBytes: cbv_size,
+                            };
+                            host.device.CreateConstantBufferView(Some(&cbv), slot_handle(at));
+                        } else {
+                            let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                            host.device.CreateConstantBufferView(Some(&null_cbv), slot_handle(at));
+                        }
+                        host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), slot_handle(at + 1));
+                    }
+                    let kept = Some(shadow.buffer.clone());
+                    let listed = Listed {
+                        kind: Some(victory_shader::native::ResourceType::Cbv),
+                        texture: false,
+                        cbv_direct: direct_kind,
+                        cbv_size: size,
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.made.entry(words).or_insert(ListView {
+                        view,
+                        at,
+                        twin: true,
+                        kept,
+                        cbv_shadow: (direct_kind == 2).then_some((shadow, address, size)),
+                        listed,
+                    })
+                } else {
+                    let twin = twinned(&view);
+                    let kept = make_twinned(&view, slot_handle(at), Some(slot_handle(at + 1)))?;
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        cbv_direct: 0,
+                        cbv_size: 0,
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.made.entry(words).or_insert(ListView {
+                        view,
+                        at,
+                        twin,
+                        kept,
+                        cbv_shadow: None,
+                        listed,
+                    })
+                }
+            };
+            // In shadow_mode == 2, if this cached CBV range later acquired GPU
+            // writes, fall back to the normal CBV path for this draw.
+            if made.listed.cbv_direct == 2
+                && crate::port_cbv::shadow_mode() == 2
+                && made
+                    .cbv_shadow
+                    .as_ref()
+                    .is_some_and(|(s, addr, sz)| s.is_gpu_written_in(*addr, u64::from(*sz)))
+            {
+                crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
+                return None;
+            }
+            batch.push_main_tb44(self, index, slot_handle(made.at));
+            if made.twin && twins {
+                batch.push_twin_tb44(self, self.raw + index, slot_handle(made.at + 1));
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            self.keep_ref(index, made.kept.as_ref());
+            let effective_kind = kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
+            let need_view = made.listed.cbv_direct == 0
+                && effective_kind.is_some_and(|k| {
+                    !(k == victory_shader::native::ResourceType::Srv
+                        && made.listed.ready.0 == epoch
+                        && made.listed.ready.1 == tested_depth)
+                });
+            let view = need_view.then(|| made.view.clone());
+            Some((made.listed, view))
+        })
+    }
+
+    /// Copies a slice of `(dst_slot, src_handle)` entries in sorted `dst_slot`
+    /// order using coalesced `CopyDescriptors` calls (1 COM call per contiguous
+    /// destination run).
+    fn copy_runs_tb44(&self, entries: &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        #[cfg(feature = "diagnostics")]
+        if !self.written.is_empty() {
+            let now = crate::host::coarse_ms() as u32;
+            for &(to, _) in entries {
+                if let Some(written) = self.written.get(to as usize) {
+                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let mut i = 0;
+        while i < entries.len() {
+            let dst0 = entries[i].0;
+            let mut end = i + 1;
+            while end < entries.len() && entries[end].0 == dst0 + (end - i) as u32 {
+                end += 1;
+            }
+            let run_len = end - i;
+            if run_len == 1 {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC_SIMPLE);
+                // SAFETY: a slot of our heap, and one of this thread's ListViews heap.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(dst0),
+                        entries[i].1,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC);
+                let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); CopyBatch::CAP];
+                for (k, &(_, src)) in entries[i..end].iter().enumerate() {
+                    srcs[k] = src;
+                }
+                let dst_start = self.cpu(dst0);
+                let dst_size = run_len as u32;
+                // SAFETY: contiguous destination slots in our heap and valid source
+                // handles in this thread's non-shader-visible ListViews heap.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        1,
+                        &dst_start,
+                        Some(&dst_size),
+                        dst_size,
+                        srcs.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+            i = end;
+        }
+    }
+    }
+
+    impl CopyBatch {
+    #[inline]
+    fn push_main_tb44(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.main_len == Self::CAP {
+            heap.copy_runs_tb44(&self.main[..self.main_len]);
+            self.main_len = 0;
+        }
+        self.main[self.main_len] = (dst, src);
+        self.main_len += 1;
+    }
+
+    #[inline]
+    fn push_twin_tb44(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.twin_len == Self::CAP {
+            heap.copy_runs_tb44(&self.twins[..self.twin_len]);
+            self.twin_len = 0;
+        }
+        self.twins[self.twin_len] = (dst, src);
+        self.twin_len += 1;
+    }
+
+    fn flush_tb44(&mut self, heap: &HostHeap) {
+        if self.main_len > 0 {
+            heap.copy_runs_tb44(&self.main[..self.main_len]);
+            self.main_len = 0;
+        }
+        if self.twin_len > 0 {
+            heap.copy_runs_tb44(&self.twins[..self.twin_len]);
+            self.twin_len = 0;
+        }
+    }
+    }
+
+    fn words_of(j: usize) -> [u32; 3] {
+        [crate::descriptor::VIEW_TAG, 0x00B4_5000 + j as u32, 0x0F00_0001 + (j as u32 % 7)]
+    }
+
+    /// Remplit la `ListViews` du thread : `RECORDS` vues brutes sur 4 tampons,
+    /// une sur dix tenue pour un CBV direct en place.
+    fn seed(buffers: &[ID3D12Resource]) -> bool {
+        let Some(host) = host() else { return false };
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = ListViews::new();
+            }
+            let Some(views) = views.as_mut() else { return false };
+            views.recording = RECORDING;
+            views.made.clear();
+            for j in 0..RECORDS {
+                let at = 2 * j as u32;
+                let buffer = &buffers[j % buffers.len()];
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: (j as u64 % 64) * 16,
+                            NumElements: 64 + j as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                let handle = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + i as usize * views.step };
+                // SAFETY: slots of this thread's ListViews heap; live buffers.
+                unsafe {
+                    host.device.CreateShaderResourceView(buffer, Some(&desc), handle(at));
+                    host.device.CreateShaderResourceView(buffer, Some(&desc), handle(at + 1));
+                }
+                let cbv = j % 10 == 9;
+                views.made.insert(
+                    words_of(j),
+                    ListView {
+                        view: View::Shader(0, None),
+                        at,
+                        twin: true,
+                        kept: Some(buffer.clone()),
+                        cbv_shadow: None,
+                        listed: Listed {
+                            kind: Some(if cbv { ResourceType::Cbv } else { ResourceType::Srv }),
+                            texture: false,
+                            cbv_direct: u8::from(cbv),
+                            cbv_size: if cbv { 256 } else { 0 },
+                            ready: (0, 0, false),
+                            tabled: None,
+                        },
+                    },
+                );
+            }
+            true
+        })
+    }
+
+    /// Les enregistrements de la table `t` (pseudo-aléatoires, reproductibles).
+    fn table_words(t: usize, n: u32, out: &mut Vec<[u32; 3]>) {
+        out.clear();
+        let mut x = (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push(words_of((x % RECORDS as u64) as usize));
+        }
+    }
+
+    /// Une table : `make_listed_into` slot par slot puis flush, par le
+    /// chemin TB44 (`newer` faux) ou le chemin courant.
+    fn one_table(heap: &HostHeap, words: &[[u32; 3]], first: u32, newer: bool) -> (std::time::Duration, std::time::Duration) {
+        let t0 = std::time::Instant::now();
+        let mut batch = CopyBatch::new();
+        for (k, &w) in words.iter().enumerate() {
+            let index = first + k as u32;
+            let r = if newer {
+                heap.make_listed_into(RECORDING, w, index, 1, 0, Some(ResourceType::Srv), false, &mut batch)
+            } else {
+                heap.make_listed_into_tb44(RECORDING, w, index, 1, 0, Some(ResourceType::Srv), false, &mut batch)
+            };
+            assert!(std::hint::black_box(r).is_some());
+        }
+        let t1 = std::time::Instant::now();
+        if newer {
+            heap.flush_copy_batch(&mut batch);
+        } else {
+            batch.flush_tb44(heap);
+        }
+        (t1 - t0, t1.elapsed())
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Phases {
+        listed: u128,
+        flush: u128,
+        tabled: u128,
+        retire: u128,
+        tables: u64,
+        slots: u64,
+    }
+
+    /// Une passe : `tables` tables sur un anneau de slots dynamiques (les
+    /// slots sont repris par d'autres vues, comme en jeu).
+    fn pass(heap: &HostHeap, ring: (u32, u32), tables: usize, frame: u64, newer: bool) -> Phases {
+        let mut p = Phases::default();
+        let mut words = Vec::with_capacity(64);
+        let mut cursor = 0u32;
+        for t in 0..tables {
+            let n = SIZES[t % SIZES.len()];
+            if cursor + n > ring.1 {
+                cursor = 0;
+            }
+            let first = ring.0 + cursor;
+            cursor += n;
+            table_words(t + frame as usize * 7919, n, &mut words);
+            let t0 = std::time::Instant::now();
+            heap.slots_tabled((t as u32 * 16) % (heap.count() - 64), n, frame);
+            p.tabled += t0.elapsed().as_nanos();
+            let (listed, flush) = one_table(heap, &words, first, newer);
+            let t3 = std::time::Instant::now();
+            crate::host::flush_retired_tls();
+            p.retire += t3.elapsed().as_nanos();
+            p.listed += listed.as_nanos();
+            p.flush += flush.as_nanos();
+            p.tables += 1;
+            p.slots += u64::from(n);
+        }
+        p
+    }
+
+    fn fixture(ring: u32) -> Option<(HostHeap, Vec<ID3D12Resource>, (u32, u32))> {
+        let host = host()?;
+        let heap = HostHeap::new(false, 4096)?;
+        let buffers: Vec<_> = (0..4).map(|_| host.shared_buffer(1 << 16).map(|b| b.0)).collect::<Option<_>>()?;
+        if !seed(&buffers) {
+            return None;
+        }
+        let first = heap.dynamic(ring)?;
+        Some((heap, buffers, (first, ring)))
+    }
+
+    /// Octets des slots principaux et jumeaux bruts d'une plage, état des
+    /// jumeaux et ressource gardée.
+    fn snapshot(heap: &HostHeap, first: u32, n: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let step = heap.step as usize;
+        for i in first..first + n {
+            for at in [heap.cpu(i), heap.cpu(heap.raw + i)] {
+                let mut bytes = vec![0u8; step];
+                assert!(crate::host::read_into(at.ptr as *const u8, &mut bytes));
+                out.extend_from_slice(&bytes);
+            }
+            out.push(u8::from(heap.twins[i as usize].load(std::sync::atomic::Ordering::Relaxed)));
+            out.extend_from_slice(&heap.kept_raw[i as usize].load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+        }
+        out
+    }
+
+    /// Ancien (TB44) et nouveau chemin produisent les mêmes tables, octet
+    /// par octet : descripteurs, jumeaux bruts, état des jumeaux, ressource
+    /// gardée par slot.
+    #[test]
+    fn tb45_tables_are_the_same_bytes_before_and_after() {
+        let Some((heap, _buffers, ring)) = fixture(4096) else {
+            return; // pas de GPU hôte
+        };
+        let tables = 450;
+        let slots: u32 = (0..tables).map(|t| SIZES[t % SIZES.len()]).sum();
+        assert!(slots <= ring.1);
+        let run = |newer: bool| {
+            let mut words = Vec::new();
+            let mut cursor = ring.0;
+            for t in 0..tables {
+                let n = SIZES[t % SIZES.len()];
+                table_words(t, n, &mut words);
+                one_table(&heap, &words, cursor, newer);
+                cursor += n;
+            }
+            crate::host::flush_retired_tls();
+            snapshot(&heap, ring.0, slots)
+        };
+        let reset = || {
+            for i in ring.0..ring.0 + slots {
+                heap.make_null(i);
+            }
+        };
+        let before = run(false);
+        reset();
+        let after = run(true);
+        reset();
+        let again = run(false);
+        assert_eq!(before.len(), after.len());
+        assert!(before == again, "l'ancien chemin est reproductible");
+        let differ = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "TB45 egalite: {tables} tables, {slots} slots, {} octets compares, {differ} differents",
+            before.len()
+        );
+        assert_eq!(differ, 0, "mêmes descripteurs, même ordre, mêmes jumeaux");
+    }
+
+    /// `cargo test --release -p victory-gpu tb45_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-banc TB45, lancé à la main"]
+    fn tb45_bench() {
+        // Un anneau large : les slots repris ne sont plus dans les caches, comme en jeu.
+        let Some((heap, _buffers, ring)) = fixture(1 << 16) else {
+            eprintln!("TB45 bench: pas de GPU hote");
+            return;
+        };
+        let tables = 20_000;
+        pass(&heap, ring, 2_000, 1, false);
+        pass(&heap, ring, 2_000, 1, true);
+        let mut rounds: [Vec<Phases>; 2] = [Vec::new(), Vec::new()];
+        for r in 0..9 {
+            for newer in if r % 2 == 0 { [false, true] } else { [true, false] } {
+                rounds[usize::from(newer)].push(pass(&heap, ring, tables, 2 + r, newer));
+            }
+        }
+        for (name, rs) in [("avant", &rounds[0]), ("apres", &rounds[1])] {
+            let med = |f: &dyn Fn(&Phases) -> u128| {
+                let mut v: Vec<f64> = rs.iter().map(|p| f(p) as f64 / p.tables as f64 / 1000.0).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let (l, f, t, re) = (med(&|p| p.listed), med(&|p| p.flush), med(&|p| p.tabled), med(&|p| p.retire));
+            let slots = rs[0].slots as f64 / rs[0].tables as f64;
+            eprintln!(
+                "TB45 {name}: us/table listed {l:.3} flush {f:.3} tabled {t:.3} retire {re:.3} total {:.3} (slots/table {slots:.2}, us/slot listed {:.3})",
+                l + f + t + re,
+                l / slots
+            );
+        }
+    }
+
+    /// `cargo test --release -p victory-gpu tb45_hash_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-banc TB45, lancé à la main"]
+    fn tb45_hash_bench() {
+        use std::collections::HashMap;
+        use std::hash::BuildHasherDefault;
+        fn time<H: std::hash::Hasher + Default>(keys: usize) -> f64 {
+            let map: HashMap<[u32; 3], u32, BuildHasherDefault<H>> = (0..keys).map(|j| (words_of(j), j as u32)).collect();
+            let probes: Vec<[u32; 3]> = (0..1 << 16).map(|k: usize| words_of(k.wrapping_mul(2_654_435_761) % keys)).collect();
+            let mut best = f64::MAX;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                let mut sum = 0u64;
+                for p in &probes {
+                    sum += u64::from(*map.get(std::hint::black_box(p)).unwrap());
+                }
+                std::hint::black_box(sum);
+                best = best.min(t.elapsed().as_nanos() as f64 / probes.len() as f64);
+            }
+            best
+        }
+        for keys in [512, 8192] {
+            let (a, b) = (time::<crate::host::AddressHash>(keys), time::<RecordWordsHash>(keys));
+            eprintln!("TB45 hash: {keys} cles, ns/lookup AddressHash {a:.2} RecordWordsHash {b:.2}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tb59_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    #[test]
+    fn tb59_microbench_6t_clock_heap_and_queue_texture() {
+        const THREADS: usize = 6;
+
+        // 1) Clock: now_ms() (QPC) vs coarse_ms() (GetTickCount64) across 6 threads
+        const CLOCK_ITERS: usize = 50_000;
+        let b1 = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let b = b1.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0u64;
+                    for _ in 0..CLOCK_ITERS {
+                        acc = acc.wrapping_add(crate::host::now_ms());
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let clock_before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let b2 = Arc::new(Barrier::new(THREADS));
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let b = b2.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0u64;
+                    for _ in 0..CLOCK_ITERS {
+                        acc = acc.wrapping_add(crate::host::coarse_ms());
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let clock_after_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 2) APU PCM buffer: fresh 46 KiB Vec alloc+free vs TLS scratch reuse across 6 threads
+        const APU_ITERS: usize = 5_000;
+        const PCM_LEN: usize = 5760 * 2;
+        let b3 = Arc::new(Barrier::new(THREADS));
+        let t2 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let b = b3.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0f32;
+                    for i in 0..APU_ITERS {
+                        let mut pcm = vec![0f32; PCM_LEN];
+                        pcm[i % PCM_LEN] = 1.0;
+                        acc += pcm[i % PCM_LEN];
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let apu_before_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let b4 = Arc::new(Barrier::new(THREADS));
+        let t3 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let b = b4.clone();
+                s.spawn(move || {
+                    b.wait();
+                    let mut pcm = vec![0f32; PCM_LEN];
+                    let mut acc = 0f32;
+                    for i in 0..APU_ITERS {
+                        pcm.fill(0.0);
+                        pcm[i % PCM_LEN] = 1.0;
+                        acc += pcm[i % PCM_LEN];
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        let apu_after_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        // 3) HostHeap::queue_texture(seen=true): mutex lock vs lock-free is_set fast path across 6 threads
+        const QT_ITERS: usize = 20_000;
+        let mut qt_before_ms = 0.0f64;
+        let mut qt_after_ms = 0.0f64;
+        if let Some(heap) = HostHeap::new(false, 4096) {
+            for i in 0..512u32 {
+                heap.test_queue_written(i, 1);
+            }
+            let b5 = Arc::new(Barrier::new(THREADS));
+            let t4 = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let h = &heap;
+                    let b = b5.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        for i in 0..QT_ITERS {
+                            let idx = ((i + tid * 37) % 512) as u32;
+                            let mut tq = h.textures.lock().unwrap_or_else(|e| e.into_inner());
+                            tq.written(idx, 1, 0, true);
+                        }
+                    });
+                }
+            });
+            qt_before_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+            let b6 = Arc::new(Barrier::new(THREADS));
+            let t5 = Instant::now();
+            std::thread::scope(|s| {
+                for tid in 0..THREADS {
+                    let h = &heap;
+                    let b = b6.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        for i in 0..QT_ITERS {
+                            let idx = ((i + tid * 37) % 512) as u32;
+                            h.queue_texture(idx, true, true, 1);
+                        }
+                    });
+                }
+            });
+            qt_after_ms = t5.elapsed().as_secs_f64() * 1e3;
+        }
+
+        println!(
+            "TB59_MICROBENCH_6T:\n  CLOCK_COARSE: before={clock_before_ms:.2}ms after={clock_after_ms:.2}ms speedup={:.2}x\n  APU_SCRATCH: before={apu_before_ms:.2}ms after={apu_after_ms:.2}ms speedup={:.2}x\n  QUEUE_TEXTURE_SEEN: before={qt_before_ms:.2}ms after={qt_after_ms:.2}ms speedup={:.2}x",
+            clock_before_ms / clock_after_ms.max(0.001),
+            apu_before_ms / apu_after_ms.max(0.001),
+            if qt_after_ms > 0.0 { qt_before_ms / qt_after_ms } else { 0.0 },
+        );
+    }
 }

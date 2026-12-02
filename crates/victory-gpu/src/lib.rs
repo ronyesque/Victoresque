@@ -46,6 +46,12 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+mod evict;
+#[cfg(windows)]
+mod detile;
+#[cfg(windows)]
+mod feedback;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;

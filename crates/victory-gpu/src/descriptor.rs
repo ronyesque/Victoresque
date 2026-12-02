@@ -880,6 +880,88 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// TB70 (patches 0006 + 0009): finds textures in `raws` (`com_raw -> resource_ptr`)
+/// that can be evicted by nulling their descriptor-heap slots.
+/// Returns `(resource_ptr -> (slots, is_bindless_park), kept_seen_count, blocked_count)`.
+#[cfg(windows)]
+pub(crate) fn evictable_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+    fb_cutoff: Option<u64>,
+) -> (std::collections::HashMap<usize, (Vec<(usize, u32)>, bool)>, u64, u64) {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut by_tex: std::collections::HashMap<usize, (Vec<(usize, u32)>, bool)> = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (index, raw, tabled_ok, lately, fb_idle) in host.slots_showing(&set, frame, cutoff, fb_cutoff) {
+            if lately {
+                seen.insert(raw);
+            }
+            if tabled_ok {
+                by_tex.entry(raw).or_insert_with(|| (Vec::new(), false)).0.push((at, index));
+            } else if fb_idle {
+                let e = by_tex.entry(raw).or_insert_with(|| (Vec::new(), false));
+                e.0.push((at, index));
+                e.1 = true;
+            } else {
+                blocked.insert(raw);
+            }
+        }
+    }
+    let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
+    by_tex.retain(|raw, _| !blocked.contains(raw) && !seen.contains(raw));
+    let out = by_tex
+        .into_iter()
+        .filter_map(|(raw, v)| Some((*raws.get(&raw)?, v)))
+        .collect();
+    (out, kept, blocked.len() as u64)
+}
+
+/// TB70: resets/nulls `slots` matching `expected_raw` (and parks them if `park`).
+#[cfg(windows)]
+pub(crate) fn reset_evicted_slots(slots: &[(usize, u32)], expected_raw: usize, park: bool) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0u64;
+    for &(heap_at, index) in slots {
+        if !heaps.iter().any(|&(_, _, at)| at == heap_at) {
+            continue;
+        }
+        // SAFETY: registered heap is live while `SHADER_HEAPS` is held.
+        let Some(Some(host)) = unsafe { &*(heap_at as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.reset_evicted_slot(index, expected_raw, park) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// TB70 (patch 0009): unparks a bindless slot that a shader just read so the
+/// texture queue re-uploads its texture immediately.
+#[cfg(windows)]
+pub(crate) fn unpark_slot(index: u32) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heap is live while `SHADER_HEAPS` is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.unpark_slot(index) {
+            any = true;
+        }
+    }
+    any
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -1023,6 +1105,7 @@ impl Drop for Heap {
         if let Some(key) = host_key {
             crate::memory::release_heap(key);
         }
+        crate::draw::purge_table_cache_heap(at);
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -1390,6 +1473,7 @@ impl Views {
         let next_gen = ((generation + 1) & GENERATIONS).max(1);
         self.list[i as usize].1 = next_gen;
         entry_gen_store(i, next_gen);
+        FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.free.push(i);
     }
 
@@ -1801,6 +1885,7 @@ static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
+    crate::resource::bump_view_gen(resource);
     MADE_LATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1885,6 +1970,22 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Monotonic counter bumped whenever any view record is forgotten or freed.
+/// Allows the inter-list descriptor table cache (`draw.rs`) to skip per-slot
+/// `is_view_live` checks on the fast path when no views were forgotten.
+static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn forget_gen() -> u64 {
+    FORGET_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn test_words_for(view: View) -> [u32; 3] {
+    let [i, generation] = words_for(view);
+    [VIEW_TAG, i, generation]
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1896,6 +1997,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut forgot_any = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1908,9 +2010,13 @@ pub(crate) fn forget(resource: usize) {
         let next_gen = ((generation + 1) & GENERATIONS).max(1);
         views.list[i as usize].1 = next_gen;
         entry_gen_store(i, next_gen);
+        forgot_any = true;
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+    }
+    if forgot_any {
+        FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 

@@ -1,0 +1,17 @@
+﻿GameDir=C:\Final work\victory game
+Quality=Low
+Resolution=1080p
+Console=Series S
+FrameRate=Locked 30
+RayTracing=Off
+Window=Windowed
+Overlay=On
+Mouse=On
+Keyboard=AZERTY
+KeyBinds=
+Performance=On
+Upscaler=FSR 4 (RX 9000)
+UpscaleQuality=Quality
+FrameGen=FSR 4 FG (RX 9000)
+Precompile=On
+Extra=VICTORY_WINDOW_KB=512;VICTORY_WINDOW_TAILS=1;VICTORY_TIMELINE=45+60+75+90+105+120+135+150+165+180+195+210+225+240+255+270+285+300,2,C:\Final work\amd2jeu\VIctory-AMD-v2026.11.30.2\logs\tl2.json

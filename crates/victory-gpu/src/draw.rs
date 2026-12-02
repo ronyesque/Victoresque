@@ -539,6 +539,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Shared dynamic ranges referenced via the inter-list table cache
+    /// (`VICTORY_TABLE_CACHE=1`): kept alive until this list's GPU fence
+    /// completes (`tables_done`), even if evicted from the shared cache.
+    cached_dynamic: Vec<std::sync::Arc<SharedDynamicRange>>,
     /// Keeps ranges returned by a synchronous execute out of the pressure
     /// sweep until the host recording is reset or destroyed.
     dynamic_replay: Option<std::sync::Arc<()>>,
@@ -568,6 +572,11 @@ impl Drop for State {
         self.dynamic_slab = None;
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(&self.dynamic, None);
+        }
+        for range in self.cached_dynamic.drain(..) {
+            if std::sync::Arc::strong_count(&range) == 1 {
+                crate::host::retire(range);
+            }
         }
     }
 }
@@ -610,7 +619,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, replayable: bool) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.cached_dynamic.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -623,6 +632,13 @@ impl State {
                 .then(|| self.dynamic_replay.get_or_insert_with(Default::default));
             crate::descriptor::release_dynamic_batch(&self.dynamic, replay.as_deref());
             self.dynamic.clear();
+        }
+        if !self.cached_dynamic.is_empty() {
+            for range in self.cached_dynamic.drain(..) {
+                if std::sync::Arc::strong_count(&range) == 1 {
+                    crate::host::retire(range);
+                }
+            }
         }
         self.fresh_tables.clear();
         self.cbv_pages.clear();
@@ -3101,15 +3117,15 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due_rich(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let known: std::collections::HashSet<u32> = due.iter().map(|s| s.index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let (ahead, _) = host.texture_slots_due_rich(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            due.extend(ahead.into_iter().filter(|s| !known.contains(&s.index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -3187,43 +3203,42 @@ impl State {
         drop(_p2_ht_bk);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::HT_SLOTS_SCANNED, due.len() as u64);
         let _p2_ht_up = crate::phase2_prof::span(crate::phase2_prof::t::HT_LOOP_UPLOAD);
+        struct SlotBatch<'a> {
+            host: &'a crate::descriptor::host::HostHeap,
+            pending: Vec<crate::descriptor::host::TextureSlotUpdate>,
+        }
+        impl<'a> SlotBatch<'a> {
+            fn push(&mut self, u: crate::descriptor::host::TextureSlotUpdate) {
+                self.pending.push(u);
+                if self.pending.len() >= 64 {
+                    self.host.texture_slots_apply(&mut self.pending);
+                }
+            }
+            fn done(&mut self, index: u32, write: u64, again: Option<(u64, u64)>) {
+                match again {
+                    Some((due, mapped)) => self.push(crate::descriptor::host::TextureSlotUpdate::Partly(index, write, due, mapped)),
+                    None => self.push(crate::descriptor::host::TextureSlotUpdate::Done(index, write)),
+                }
+            }
+        }
+        impl Drop for SlotBatch<'_> {
+            fn drop(&mut self) {
+                self.host.texture_slots_apply(&mut self.pending);
+            }
+        }
+        let mut updates = SlotBatch { host, pending: Vec::with_capacity(64) };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
+        for slot in due {
+            let (index, write, slot_mapped, slot_checked) = (slot.index, slot.write, slot.mapped, slot.checked);
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
             }
-            // A placed texture whose memory is not mapped (not streamed in
-            // yet, or streamed out again: the heap keeps tens of thousands
-            // of such views) gets no host texture; looked at again soon (a
-            // title writes a texture's view before its pages are mapped,
-            // and the pass runs early in a frame). One of which some is
-            // mapped (a texture streaming in: its smaller mips lie at the
-            // start of its memory and arrive first) is uploaded with what
-            // is there, and again when more is. (It was uploaded again
-            // every 120 frames, changed or not; and asked by its first
-            // page alone, one whose first page is the one missing counted
-            // as not there.)
-            // A slot uploaded whole is looked at again a few times
-            // (`RECHECK_FRAMES`): the title writes a texture's view, and
-            // may fill the texture's memory itself only afterwards, with
-            // no descriptor write and nothing from the runtime to tell of
-            // it. The host copy then kept what the memory held at the
-            // first look for the rest of the run. The look reads 48 KiB;
-            // only a changed texture is uploaded again.
-            // Once a texture has changed without a notice, keep checking
-            // it at the longest interval after the initial checks end.
-            // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
-            // One found changed by such a look is looked at in the next frame
-            // again: the textures left that change unnoticed are ones the
-            // title paints all the time through another view of their pages
-            // (all their blocks are shown at other addresses too), and each
-            // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
-            if let Some(mut checked) = host.texture_slot_checked(index, write) {
+            if let Some(mut checked) = slot_checked {
                 let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
                     checked;
                 if crate::texture::fingerprint(at, len) == fingerprint {
@@ -3231,9 +3246,9 @@ impl State {
                     match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
-                            host.texture_slot_recheck(index, write, frame + wait, checked);
+                            updates.push(crate::descriptor::host::TextureSlotUpdate::Recheck(index, write, frame + wait, checked));
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        None => updates.done(index, write, None),
                     }
                     continue;
                 }
@@ -3263,7 +3278,7 @@ impl State {
                     );
                 }
             }
-            let schedule_recheck = |address, bytes| {
+            let mut schedule_recheck = |updates: &mut SlotBatch<'_>, address, bytes| {
                 // Aliased textures (physical pages mapped at another virtual address where
                 // the title writes/streams in place) are marked `changed_in_place` up front
                 // so they recheck within 4 frames instead of staying black for 192-968 frames.
@@ -3271,7 +3286,7 @@ impl State {
                     && !crate::inplace::shown_elsewhere(address as usize & !0xffff, (address + bytes) as usize)
                         .is_empty();
                 let wait = if aliased { RECHECK_FRAMES[0].min(4) } else { again_in };
-                host.texture_slot_recheck(
+                updates.push(crate::descriptor::host::TextureSlotUpdate::Recheck(
                     index,
                     write,
                     frame + wait,
@@ -3283,7 +3298,7 @@ impl State {
                         uploaded: frame,
                         changed_in_place: changed_in_place || aliased,
                     },
-                );
+                ));
             };
             let mut partly = None;
             let mut there = None;
@@ -3296,15 +3311,15 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    updates.push(crate::descriptor::host::TextureSlotUpdate::Later(index, write, frame, most));
                     continue;
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if mapped <= slot_mapped {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        updates.push(crate::descriptor::host::TextureSlotUpdate::Later(index, write, frame, most));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -3321,7 +3336,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
+                updates.done(index, write, None);
                 continue;
             }
             // From here on a host texture is made: not without room. The
@@ -3390,10 +3405,10 @@ impl State {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        // Held back until the card has room again (`texture_slots_room`)
+                        // or the slot/memory is rewritten (`written`/`changed`), avoiding
+                        // repeated VirtualQuery + lock churn while `!room`.
+                        updates.push(crate::descriptor::host::TextureSlotUpdate::Held(index, write, u64::MAX));
                         if refused > 1024 {
                             break;
                         }
@@ -3442,7 +3457,7 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
-                    host.texture_slot_done(index, write, None);
+                    updates.done(index, write, None);
                     continue;
                 }
             };
@@ -3480,8 +3495,8 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
-                    Some((at, len)) => schedule_recheck(at, len),
-                    None => host.texture_slot_done(index, write, again),
+                    Some((at, len)) => schedule_recheck(&mut updates, at, len),
+                    None => updates.done(index, write, again),
                 }
                 continue;
             }
@@ -3578,7 +3593,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                updates.done(index, write, again);
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -3603,10 +3618,11 @@ impl State {
             crate::phase2_prof::inc(crate::phase2_prof::c::HT_UPLOADED);
             match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => schedule_recheck(at, len),
-                None => host.texture_slot_done(index, write, again),
+                Some((at, len)) => schedule_recheck(&mut updates, at, len),
+                None => updates.done(index, write, again),
             }
         }
+        drop(updates);
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -4469,6 +4485,27 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let want_cache = table_cache_enabled() && n <= TABLE_CACHE_MAX_N;
+            if want_cache && !self.fresh_tables.contains_key(&key) {
+                let frame = crate::frame::current();
+                if let Some((range, need_slots_tabled)) = table_cache_lookup(
+                    SharedTableKey { heap: heap_ptr, table, n, hash: key.2 },
+                    &cached_words[..n as usize],
+                    frame,
+                ) {
+                    let first = range.first;
+                    self.cached_dynamic.push(range);
+                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                    if need_slots_tabled
+                        && let Some(title) = title_first
+                    {
+                        let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
+                        host.slots_tabled(title, n, frame);
+                    }
+                }
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
@@ -4568,9 +4605,20 @@ impl State {
                 continue;
             }
             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_MISS);
+            let forget_gen_before = if want_cache { crate::descriptor::forget_gen() } else { 0 };
+            let shadow_gen_before = if want_cache { crate::shadow::table_cache_gen() } else { (0, 0, 0) };
+            let mut cacheable = want_cache;
+            let mut tex_gens: Vec<(u16, u64)> = Vec::new();
+            let mut buffer_views: Vec<CachedBufferView> = Vec::new();
+            let dedicated_alloc = want_cache;
             let first = {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
+                let allocated = if dedicated_alloc {
+                    host.dynamic(n)
+                } else {
+                    self.alloc_dynamic(heap_ptr, host, n)
+                };
+                let Some(first) = allocated else {
                     // No room: the draw must not run with the title's own
                     // offsets (slots never made for it); `bind` drops it.
                     made.push((slot, u32::MAX));
@@ -4581,18 +4629,17 @@ impl State {
             };
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
+            let frame_now = crate::frame::current();
             if let Some(title) = title_first {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let frame = crate::frame::current();
                 if n <= 64 {
-                    host.slots_tabled(title, n, frame);
+                    host.slots_tabled(title, n, frame_now);
                 } else {
                     for k in (0..n).filter(|&k| group.entry(k).is_some()) {
-                        host.slots_tabled(title + k, 1, frame);
+                        host.slots_tabled(title + k, 1, frame_now);
                     }
                 }
             }
@@ -4619,6 +4666,7 @@ impl State {
                 if !port_cbv_on
                     && let Some((address, size)) = crate::descriptor::inline_constant(words)
                 {
+                    cacheable = false;
                     let _p2_cbv = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_CBV_DEFER);
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
@@ -4665,10 +4713,16 @@ impl State {
                 {
                     if listed.cbv_direct != 0 {
                         if listed.cbv_direct == 1 {
+                            if cacheable
+                                && !record_in_place_cbv_words(words, &mut buffer_views)
+                            {
+                                cacheable = false;
+                            }
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
                             crate::port_cbv::in_place(listed.cbv_size);
                         } else {
+                            cacheable = false;
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_SHADOW_BYTES, u64::from(listed.cbv_size));
@@ -4686,6 +4740,16 @@ impl State {
                             crate::port_cbv::shadow_direct(listed.cbv_size);
                         }
                         continue;
+                    }
+                    if cacheable {
+                        let dep_ok = match listed_view_opt.as_ref() {
+                            Some(view) => record_non_cbv_dep(view, &mut tex_gens, &mut buffer_views),
+                            None => crate::descriptor::view_words(words)
+                                .is_some_and(|v| record_non_cbv_dep(&v, &mut tex_gens, &mut buffer_views)),
+                        };
+                        if !dep_ok {
+                            cacheable = false;
+                        }
                     }
                     if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
@@ -4769,9 +4833,18 @@ impl State {
                                     let width = shadow.width();
                                     if host.constant_raw_at_known(index, &shadow.buffer, gpu, offset, width, size) {
                                         if shadow.in_place() {
+                                            if cacheable {
+                                                buffer_views.push(CachedBufferView::InPlaceCbv {
+                                                    address,
+                                                    size,
+                                                    raw: shadow.buffer.as_raw() as usize,
+                                                    gpu,
+                                                });
+                                            }
                                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
                                             crate::port_cbv::in_place(size);
                                         } else {
+                                            cacheable = false;
                                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
                                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_SHADOW_BYTES, u64::from(size));
                                             self.refresh_cbv_pages(list, &shadow, address, size);
@@ -4785,6 +4858,7 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        cacheable = false;
                         let _p2_cbv = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_CBV_DEFER);
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_COPY);
                         crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_COPY_BYTES, u64::from(size));
@@ -4806,6 +4880,9 @@ impl State {
                         host.constant_at_known(index, &buffer, gpu, gpu.saturating_sub(base), size);
                     }
                     Some(view) => {
+                        if cacheable && !record_non_cbv_dep(&view, &mut tex_gens, &mut buffer_views) {
+                            cacheable = false;
+                        }
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
                             host.make_at(index, &view);
@@ -4831,6 +4908,9 @@ impl State {
                         }
                     }
                     None => {
+                        if words != [0, 0, 0] {
+                            cacheable = false;
+                        }
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
                             host.make_null(index);
@@ -4846,6 +4926,34 @@ impl State {
                 host.flush_copy_batch(&mut copy_batch);
                 // Take-outs of the queue of textures put off while its lock was held.
                 host.tabled_flush();
+            }
+            if dedicated_alloc {
+                let gens_stable = cacheable
+                    && forget_gen_before == crate::descriptor::forget_gen()
+                    && (buffer_views.is_empty()
+                        || shadow_gen_before == crate::shadow::table_cache_gen())
+                    && tex_gens
+                        .iter()
+                        .all(|&(b, g)| crate::resource::view_gen_at(b) == g);
+                if gens_stable {
+                    let range = std::sync::Arc::new(SharedDynamicRange { heap_ptr, first, n });
+                    table_cache_insert(
+                        SharedTableKey { heap: heap_ptr, table, n, hash: key.2 },
+                        SharedTableEntry {
+                            range: std::sync::Arc::clone(&range),
+                            words: cached_words[..n as usize].to_vec().into_boxed_slice(),
+                            forget_gen: forget_gen_before,
+                            tex_gens,
+                            shadow_gen: shadow_gen_before,
+                            buffer_views,
+                            last_frame: frame_now,
+                            last_tick: 0,
+                        },
+                    );
+                    self.cached_dynamic.push(range);
+                } else {
+                    self.dynamic.push((heap_ptr, first, n));
+                }
             }
             made.push((slot, first * 32));
         }
@@ -5672,6 +5780,425 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether translated descriptor tables are shared across command lists and
+/// frames (`VICTORY_TABLE_CACHE=1`; off by default until validated).
+///
+/// Each cached entry owns a dedicated dynamic descriptor range released via
+/// `host::retire` + `descriptor::release_dynamic_batch` only after every list
+/// referencing it has completed its GPU fence. Only pure descriptor copies
+/// (no per-list scratch CBVs, no `cbv_direct == 2` shadow-direct CBVs, no
+/// placed textures, and no unresolved null slots) are cached; hits still run
+/// the per-list `readable()` / `TESTED_DEPTH` / barrier path.
+fn table_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CACHE").as_deref() != Ok("0"))
+}
+
+const TABLE_CACHE_SHARDS: usize = 16;
+const TABLE_CACHE_MAX_N: u32 = 64;
+const TABLE_CACHE_SHARD_MAX_SLOTS: u32 = 2048;
+const TABLE_CACHE_SHARD_MAX_ENTRIES: usize = 512;
+const TABLE_CACHE_IDLE_FRAMES: u64 = 60;
+
+struct SharedDynamicRange {
+    heap_ptr: usize,
+    first: u32,
+    n: u32,
+}
+
+impl Drop for SharedDynamicRange {
+    fn drop(&mut self) {
+        crate::descriptor::release_dynamic_batch(&[(self.heap_ptr, self.first, self.n)], None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedTableKey {
+    heap: usize,
+    table: u64,
+    n: u32,
+    hash: u64,
+}
+
+#[derive(Clone)]
+enum CachedBufferView {
+    InPlaceCbv {
+        address: u64,
+        size: u32,
+        raw: usize,
+        gpu: u64,
+    },
+    Buffer {
+        view: View,
+        address: u64,
+        raw: usize,
+        offset: u64,
+    },
+}
+
+struct SharedTableEntry {
+    range: std::sync::Arc<SharedDynamicRange>,
+    words: Box<[[u32; 3]]>,
+    forget_gen: u64,
+    tex_gens: Vec<(u16, u64)>,
+    shadow_gen: (u64, u64, u64),
+    buffer_views: Vec<CachedBufferView>,
+    last_frame: u64,
+    last_tick: u64,
+}
+
+struct TableCacheShard {
+    entries: std::collections::HashMap<
+        SharedTableKey,
+        SharedTableEntry,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    total_slots: u32,
+    tick: u64,
+}
+
+impl TableCacheShard {
+    fn new() -> Self {
+        Self {
+            entries: Default::default(),
+            total_slots: 0,
+            tick: 0,
+        }
+    }
+
+    fn remove_entry(&mut self, key: &SharedTableKey) -> Option<std::sync::Arc<SharedDynamicRange>> {
+        let entry = self.entries.remove(key)?;
+        self.total_slots = self.total_slots.saturating_sub(entry.range.n);
+        Some(entry.range)
+    }
+
+    fn evict_lru(&mut self, needed_slots: u32, retired: &mut Vec<std::sync::Arc<SharedDynamicRange>>) {
+        while (self.total_slots + needed_slots > TABLE_CACHE_SHARD_MAX_SLOTS
+            || self.entries.len() >= TABLE_CACHE_SHARD_MAX_ENTRIES)
+            && !self.entries.is_empty()
+        {
+            let Some((&victim_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_tick) else {
+                break;
+            };
+            if let Some(range) = self.remove_entry(&victim_key) {
+                retired.push(range);
+            }
+        }
+    }
+}
+
+static TABLE_CACHE: std::sync::OnceLock<[std::sync::Mutex<TableCacheShard>; TABLE_CACHE_SHARDS]> =
+    std::sync::OnceLock::new();
+
+fn table_cache_shards() -> &'static [std::sync::Mutex<TableCacheShard>; TABLE_CACHE_SHARDS] {
+    TABLE_CACHE.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(TableCacheShard::new())))
+}
+
+#[inline]
+fn table_cache_shard(hash: u64) -> &'static std::sync::Mutex<TableCacheShard> {
+    &table_cache_shards()[(hash as usize) & (TABLE_CACHE_SHARDS - 1)]
+}
+
+fn retire_shared_ranges(ranges: Vec<std::sync::Arc<SharedDynamicRange>>) {
+    for range in ranges {
+        if std::sync::Arc::strong_count(&range) == 1 {
+            crate::host::retire(range);
+        }
+    }
+}
+
+fn record_in_place_cbv_words(words: [u32; 3], buffer_views: &mut Vec<CachedBufferView>) -> bool {
+    if !crate::port_cbv::in_place_on() {
+        return false;
+    }
+    let Some(View::Constant(address, size)) = crate::descriptor::view_words(words) else {
+        return false;
+    };
+    let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+        return false;
+    };
+    if !shadow.in_place() {
+        return false;
+    }
+    buffer_views.push(CachedBufferView::InPlaceCbv {
+        address,
+        size,
+        raw: shadow.buffer.as_raw() as usize,
+        gpu: shadow.gpu(address),
+    });
+    true
+}
+
+fn record_non_cbv_dep(
+    view: &View,
+    tex_gens: &mut Vec<(u16, u64)>,
+    buffer_views: &mut Vec<CachedBufferView>,
+) -> bool {
+    match view {
+        View::Constant(..) => false,
+        View::Sampler(..) | View::ConsoleSampler(..) => true,
+        View::Placed(_, resource, _) => {
+            const BUFFER: u32 = 1;
+            if resource[0] != BUFFER {
+                // Conservative: do not share tables referencing placed textures.
+                return false;
+            }
+            let Some((shadow, address, _)) = crate::descriptor::host::buffer_copy(view) else {
+                return false;
+            };
+            buffer_views.push(CachedBufferView::Buffer {
+                view: view.clone(),
+                address,
+                raw: shadow.buffer.as_raw() as usize,
+                offset: shadow.offset(address),
+            });
+            true
+        }
+        View::Shader(res, _) | View::Unordered(res, _, _) => {
+            if crate::resource::buffer_bytes(*res as This).is_some() {
+                let Some((shadow, address, _)) = crate::descriptor::host::buffer_copy(view) else {
+                    return false;
+                };
+                buffer_views.push(CachedBufferView::Buffer {
+                    view: view.clone(),
+                    address,
+                    raw: shadow.buffer.as_raw() as usize,
+                    offset: shadow.offset(address),
+                });
+                true
+            } else {
+                // Only cache when the texture already has a live host resource.
+                if crate::resource::host_resource(*res as This).is_none() {
+                    return false;
+                }
+                let bucket = crate::resource::view_gen_bucket(*res);
+                if !tex_gens.iter().any(|&(b, _)| b == bucket) {
+                    tex_gens.push((bucket, crate::resource::view_gen_at(bucket)));
+                }
+                true
+            }
+        }
+    }
+}
+
+fn verify_cached_buffer_views(views: &[CachedBufferView]) -> bool {
+    for bv in views {
+        match bv {
+            CachedBufferView::InPlaceCbv { address, size, raw, gpu } => {
+                if !crate::port_cbv::in_place_on() {
+                    return false;
+                }
+                let Some(shadow) = crate::shadow::find(*address, u64::from(*size)) else {
+                    return false;
+                };
+                if !shadow.in_place()
+                    || shadow.buffer.as_raw() as usize != *raw
+                    || shadow.gpu(*address) != *gpu
+                {
+                    return false;
+                }
+            }
+            CachedBufferView::Buffer { view, address, raw, offset } => {
+                let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(view) else {
+                    return false;
+                };
+                if shadow.buffer.as_raw() as usize != *raw || shadow.offset(*address) != *offset {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn table_cache_lookup(
+    key: SharedTableKey,
+    words: &[[u32; 3]],
+    frame: u64,
+) -> Option<(std::sync::Arc<SharedDynamicRange>, bool)> {
+    table_cache_lookup_with(key, words, frame, verify_cached_buffer_views)
+}
+
+fn table_cache_lookup_with(
+    key: SharedTableKey,
+    words: &[[u32; 3]],
+    frame: u64,
+    verify_buffers: impl FnOnce(&[CachedBufferView]) -> bool,
+) -> Option<(std::sync::Arc<SharedDynamicRange>, bool)> {
+    let cur_forget = crate::descriptor::forget_gen();
+    let cur_shadow = crate::shadow::table_cache_gen();
+    let shard_lock = table_cache_shard(key.hash);
+
+    enum Probe {
+        Hit(std::sync::Arc<SharedDynamicRange>, bool),
+        Miss(Option<std::sync::Arc<SharedDynamicRange>>),
+        RecheckBuffers {
+            range: std::sync::Arc<SharedDynamicRange>,
+            buffer_views: Vec<CachedBufferView>,
+            need_slots_tabled: bool,
+        },
+    }
+
+    let probe = {
+        let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let valid = match shard.entries.get_mut(&key) {
+            None => return None,
+            Some(entry) => {
+                let words_ok = entry.words.as_ref() == words;
+                let tex_ok = words_ok
+                    && entry
+                        .tex_gens
+                        .iter()
+                        .all(|&(b, g)| crate::resource::view_gen_at(b) == g);
+                let live_ok = tex_ok
+                    && (entry.forget_gen == cur_forget
+                        || entry.words.iter().all(|w| {
+                            w[0] != crate::descriptor::VIEW_TAG
+                                || crate::descriptor::is_view_live(w[1], w[2])
+                        }));
+                if !live_ok {
+                    false
+                } else {
+                    entry.forget_gen = cur_forget;
+                    true
+                }
+            }
+        };
+        if !valid {
+            Probe::Miss(shard.remove_entry(&key))
+        } else {
+            let next_tick = shard.tick.wrapping_add(1);
+            shard.tick = next_tick;
+            let entry = shard.entries.get_mut(&key).unwrap();
+            if entry.buffer_views.is_empty() || entry.shadow_gen == cur_shadow {
+                let need_slots_tabled = entry.last_frame != frame;
+                entry.last_frame = frame;
+                entry.last_tick = next_tick;
+                Probe::Hit(std::sync::Arc::clone(&entry.range), need_slots_tabled)
+            } else {
+                // Release shard lock before querying shadow maps to keep TABLE_CACHE a leaf lock.
+                Probe::RecheckBuffers {
+                    range: std::sync::Arc::clone(&entry.range),
+                    buffer_views: entry.buffer_views.clone(),
+                    need_slots_tabled: entry.last_frame != frame,
+                }
+            }
+        }
+    };
+
+    match probe {
+        Probe::Hit(range, need_slots_tabled) => Some((range, need_slots_tabled)),
+        Probe::Miss(retired) => {
+            if let Some(r) = retired {
+                retire_shared_ranges(vec![r]);
+            }
+            None
+        }
+        Probe::RecheckBuffers {
+            range,
+            buffer_views,
+            need_slots_tabled,
+        } => {
+            let ok = verify_buffers(&buffer_views);
+            let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if ok {
+                let next_tick = shard.tick.wrapping_add(1);
+                shard.tick = next_tick;
+                if let Some(entry) = shard.entries.get_mut(&key)
+                    && std::sync::Arc::ptr_eq(&entry.range, &range)
+                {
+                    entry.shadow_gen = cur_shadow;
+                    entry.last_frame = frame;
+                    entry.last_tick = next_tick;
+                }
+                Some((range, need_slots_tabled))
+            } else {
+                let evicted = shard
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| std::sync::Arc::ptr_eq(&e.range, &range))
+                    .then(|| shard.remove_entry(&key))
+                    .flatten();
+                drop(shard);
+                drop(range);
+                if let Some(r) = evicted {
+                    retire_shared_ranges(vec![r]);
+                }
+                None
+            }
+        }
+    }
+}
+
+fn table_cache_insert(key: SharedTableKey, mut entry: SharedTableEntry) {
+    let mut retired = Vec::new();
+    {
+        let mut shard = table_cache_shard(key.hash).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = shard.remove_entry(&key) {
+            retired.push(old);
+        }
+        shard.evict_lru(entry.range.n, &mut retired);
+        let next_tick = shard.tick.wrapping_add(1);
+        shard.tick = next_tick;
+        entry.last_tick = next_tick;
+        shard.total_slots = shard.total_slots.saturating_add(entry.range.n);
+        shard.entries.insert(key, entry);
+    }
+    retire_shared_ranges(retired);
+}
+
+/// Purges all inter-list cached tables belonging to a dropped title heap.
+pub(crate) fn purge_table_cache_heap(heap: usize) {
+    let Some(shards) = TABLE_CACHE.get() else {
+        return;
+    };
+    let mut retired = Vec::new();
+    for shard_lock in shards {
+        let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let TableCacheShard { entries, total_slots, .. } = &mut *shard;
+        entries.retain(|k, e| {
+            if k.heap == heap {
+                *total_slots = total_slots.saturating_sub(e.range.n);
+                retired.push(std::sync::Arc::clone(&e.range));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    retire_shared_ranges(retired);
+}
+
+/// Evicts idle inter-list cached tables (or all tables under memory pressure)
+/// so dynamic slots and their retained resources return to reclamation passes.
+pub(crate) fn sweep_table_cache(emergency: bool) {
+    let Some(shards) = TABLE_CACHE.get() else {
+        return;
+    };
+    let now_frame = crate::frame::current();
+    let mut retired = Vec::new();
+    for shard_lock in shards {
+        let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let TableCacheShard { entries, total_slots, .. } = &mut *shard;
+        if emergency {
+            for (_, e) in entries.drain() {
+                retired.push(e.range);
+            }
+            *total_slots = 0;
+        } else {
+            entries.retain(|_, e| {
+                let keep = now_frame.saturating_sub(e.last_frame) <= TABLE_CACHE_IDLE_FRAMES;
+                if !keep {
+                    *total_slots = total_slots.saturating_sub(e.range.n);
+                    retired.push(std::sync::Arc::clone(&e.range));
+                }
+                keep
+            });
+        }
+    }
+    retire_shared_ranges(retired);
+}
+
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -6093,5 +6620,364 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod table_cache_tests {
+    use super::{
+        CachedBufferView, RecordHash, SharedDynamicRange, SharedTableEntry, SharedTableKey,
+        TABLE_CACHE_SHARD_MAX_SLOTS, purge_table_cache_heap, sweep_table_cache,
+        table_cache_insert, table_cache_lookup_with,
+    };
+
+    fn hash_words(words: &[[u32; 3]]) -> u64 {
+        let mut h = RecordHash::default();
+        for &w in words {
+            h.add(w);
+        }
+        h.0
+    }
+
+    #[test]
+    fn inter_list_cache_invalidates_when_view_content_changes_with_identical_words() {
+        let heap = 0x10_0001usize;
+        let table = 0x2000_0000u64;
+        let fake_res = 0x3000_0040usize;
+        let words = [[crate::descriptor::VIEW_TAG, 0, 0x4000_0000], [0, 0, 0]];
+        let key = SharedTableKey {
+            heap,
+            table,
+            n: words.len() as u32,
+            hash: hash_words(&words),
+        };
+        let bucket = crate::resource::view_gen_bucket(fake_res);
+        let gen0 = crate::resource::view_gen_at(bucket);
+        let range = std::sync::Arc::new(SharedDynamicRange {
+            heap_ptr: heap,
+            first: 100,
+            n: words.len() as u32,
+        });
+        table_cache_insert(
+            key,
+            SharedTableEntry {
+                range: std::sync::Arc::clone(&range),
+                words: words.to_vec().into_boxed_slice(),
+                forget_gen: crate::descriptor::forget_gen(),
+                tex_gens: vec![(bucket, gen0)],
+                shadow_gen: crate::shadow::table_cache_gen(),
+                buffer_views: vec![CachedBufferView::InPlaceCbv {
+                    address: 0x4000,
+                    size: 256,
+                    raw: 0x9999,
+                    gpu: 0x8000,
+                }],
+                last_frame: 10,
+                last_tick: 0,
+            },
+        );
+
+        // 1. Same words, same view content -> HIT (different frame sets need_slots_tabled = true).
+        let hit = table_cache_lookup_with(key, &words, 11, |_| true);
+        assert!(hit.is_some(), "expected hit for identical words and unchanged view content");
+        let (hit_range, need_tabled) = hit.unwrap();
+        assert_eq!(hit_range.first, 100);
+        assert!(need_tabled);
+
+        // Same frame second hit -> need_slots_tabled = false.
+        let (_, need_tabled_same_frame) = table_cache_lookup_with(key, &words, 11, |_| true).unwrap();
+        assert!(!need_tabled_same_frame);
+
+        // 2. Hash collision with different words -> MISS.
+        let other_words = [[crate::descriptor::VIEW_TAG, 1, 0x4000_0000], [0, 0, 0]];
+        assert!(
+            table_cache_lookup_with(key, &other_words, 11, |_| true).is_none(),
+            "different words with same key must miss"
+        );
+
+        // Re-insert for texture content invalidation check.
+        table_cache_insert(
+            key,
+            SharedTableEntry {
+                range: std::sync::Arc::clone(&range),
+                words: words.to_vec().into_boxed_slice(),
+                forget_gen: crate::descriptor::forget_gen(),
+                tex_gens: vec![(bucket, crate::resource::view_gen_at(bucket))],
+                shadow_gen: crate::shadow::table_cache_gen(),
+                buffer_views: Vec::new(),
+                last_frame: 11,
+                last_tick: 0,
+            },
+        );
+        assert!(table_cache_lookup_with(key, &words, 11, |_| true).is_some());
+
+        // 3. Same words, but underlying texture view content changed (e.g. upgraded/evicted/prefilled) -> MISS.
+        crate::resource::bump_view_gen(fake_res);
+        assert!(
+            table_cache_lookup_with(key, &words, 12, |_| true).is_none(),
+            "identical words with bumped texture view_gen must miss"
+        );
+
+        // 4. Same words, buffer shadow generation bumped:
+        //    - if backing check confirms same resource -> HIT
+        //    - if backing check sees changed resource -> MISS.
+        let key_buf = SharedTableKey {
+            heap,
+            table: table + 64,
+            n: words.len() as u32,
+            hash: hash_words(&words),
+        };
+        table_cache_insert(
+            key_buf,
+            SharedTableEntry {
+                range: std::sync::Arc::clone(&range),
+                words: words.to_vec().into_boxed_slice(),
+                forget_gen: crate::descriptor::forget_gen(),
+                tex_gens: Vec::new(),
+                shadow_gen: crate::shadow::table_cache_gen(),
+                buffer_views: vec![CachedBufferView::InPlaceCbv {
+                    address: 0x5000,
+                    size: 256,
+                    raw: 0xAAAA,
+                    gpu: 0x9000,
+                }],
+                last_frame: 12,
+                last_tick: 0,
+            },
+        );
+        crate::shadow::bump_table_cache_gen_for_test();
+        assert!(
+            table_cache_lookup_with(key_buf, &words, 12, |_| true).is_some(),
+            "unchanged backing shadow should still hit after unrelated shadow gen bump"
+        );
+        crate::shadow::bump_table_cache_gen_for_test();
+        assert!(
+            table_cache_lookup_with(key_buf, &words, 12, |_| false).is_none(),
+            "changed backing shadow with identical words must miss"
+        );
+
+        purge_table_cache_heap(heap);
+    }
+
+    #[test]
+    fn inter_list_cache_evicts_lru_and_purges_heap_and_emergency_sweep() {
+        let heap = 0x10_0002usize;
+        let words = [[0u32; 3]; 64];
+        let shard_hash = 0x100u64; // All entries map to shard 0.
+        let mut keys = Vec::new();
+        let count = (TABLE_CACHE_SHARD_MAX_SLOTS / 64) + 4;
+        for i in 0..count {
+            let key = SharedTableKey {
+                heap,
+                table: 0x3000_0000 + u64::from(i) * 2048,
+                n: 64,
+                hash: shard_hash + (u64::from(i) << 4),
+            };
+            let range = std::sync::Arc::new(SharedDynamicRange {
+                heap_ptr: heap,
+                first: 1000 + i * 64,
+                n: 64,
+            });
+            table_cache_insert(
+                key,
+                SharedTableEntry {
+                    range,
+                    words: words.to_vec().into_boxed_slice(),
+                    forget_gen: crate::descriptor::forget_gen(),
+                    tex_gens: Vec::new(),
+                    shadow_gen: crate::shadow::table_cache_gen(),
+                    buffer_views: Vec::new(),
+                    last_frame: 1,
+                    last_tick: 0,
+                },
+            );
+            keys.push(key);
+        }
+        // Oldest entry must have been evicted by bounded LRU budget.
+        assert!(table_cache_lookup_with(keys[0], &words, 1, |_| true).is_none());
+        // Most recent entry must still hit.
+        assert!(table_cache_lookup_with(*keys.last().unwrap(), &words, 1, |_| true).is_some());
+
+        // Emergency sweep clears remaining entries.
+        sweep_table_cache(true);
+        assert!(table_cache_lookup_with(*keys.last().unwrap(), &words, 1, |_| true).is_none());
+        purge_table_cache_heap(heap);
+    }
+
+    #[test]
+    fn inter_list_cache_invalidates_on_descriptor_forget_with_identical_words() {
+        let heap = 0x10_0003usize;
+        let fake_res = 0x5555_0080usize;
+        let rec = crate::descriptor::test_words_for(crate::descriptor::View::Shader(fake_res, None));
+        let words = [rec, [0, 0, 0]];
+        let key = SharedTableKey {
+            heap,
+            table: 0x4000_0000,
+            n: 2,
+            hash: hash_words(&words),
+        };
+        let range = std::sync::Arc::new(SharedDynamicRange {
+            heap_ptr: heap,
+            first: 200,
+            n: 2,
+        });
+        table_cache_insert(
+            key,
+            SharedTableEntry {
+                range,
+                words: words.to_vec().into_boxed_slice(),
+                forget_gen: crate::descriptor::forget_gen(),
+                tex_gens: Vec::new(),
+                shadow_gen: crate::shadow::table_cache_gen(),
+                buffer_views: Vec::new(),
+                last_frame: 1,
+                last_tick: 0,
+            },
+        );
+        assert!(table_cache_lookup_with(key, &words, 1, |_| true).is_some());
+        // Release the resource without changing the title's descriptor words -> must MISS.
+        crate::descriptor::forget(fake_res);
+        assert!(
+            table_cache_lookup_with(key, &words, 1, |_| true).is_none(),
+            "forgotten descriptor record with identical words must miss"
+        );
+        purge_table_cache_heap(heap);
+    }
+}
+
+#[cfg(test)]
+mod tb53_tests {
+    use std::time::Instant;
+
+    /// Invariant #1: writing a single byte into an already-uploaded texture
+    /// (start, middle, or end of a >48 KiB surface) is immediately detected by
+    /// `texture::fingerprint`, and matches `fingerprint_legacy` bit-for-bit.
+    #[test]
+    fn tb53_title_write_detected_after_upload() {
+        let mut buf = vec![0x5Au8; 128 << 10];
+        let at = buf.as_ptr() as u64;
+        let len = buf.len() as u64;
+
+        let fp0 = crate::texture::fingerprint(at, len);
+        let fp0_leg = crate::texture::fingerprint_legacy(at, len);
+        assert_eq!(fp0, fp0_leg, "fast fingerprint must match legacy bit-for-bit");
+
+        // Write 1 byte in start window
+        buf[123] ^= 0x01;
+        let fp1 = crate::texture::fingerprint(at, len);
+        assert_ne!(fp1, fp0, "start window write must be detected");
+        assert_eq!(fp1, crate::texture::fingerprint_legacy(at, len));
+
+        // Write 1 byte in middle window
+        let mid = ((len as usize / 2) & !0xfff) + 77;
+        buf[mid] ^= 0x80;
+        let fp2 = crate::texture::fingerprint(at, len);
+        assert_ne!(fp2, fp1, "middle window write must be detected");
+        assert_eq!(fp2, crate::texture::fingerprint_legacy(at, len));
+
+        // Write 1 byte in end window
+        let last = buf.len() - 17;
+        buf[last] ^= 0x40;
+        let fp3 = crate::texture::fingerprint(at, len);
+        assert_ne!(fp3, fp2, "end window write must be detected");
+        assert_eq!(fp3, crate::texture::fingerprint_legacy(at, len));
+    }
+
+    /// Micro-benchmark on realistic workload: 10,000 slots, 50 changed.
+    #[test]
+    fn tb53_microbench_10k_slots_50_changed() {
+        const TOTAL_SLOTS: usize = 10_000;
+        const RECHECK_SLOTS: usize = 2_000;
+        const CHANGED_SLOTS: usize = 50;
+        const TEX_BYTES: usize = 64 << 10;
+
+        // Allocate 64 distinct 64 KiB backing buffers (4 MiB total) to model real L3/RAM pressure.
+        let mut buffers: Vec<Vec<u8>> = (0..64)
+            .map(|i| vec![(i as u8).wrapping_mul(17).wrapping_add(3); TEX_BYTES])
+            .collect();
+        let initial_fps: Vec<u64> = buffers
+            .iter()
+            .map(|b| crate::texture::fingerprint(b.as_ptr() as u64, b.len() as u64))
+            .collect();
+
+        // Mutate 50 slots' backing data in-place (first 50 of 64 buffers).
+        for i in 0..CHANGED_SLOTS {
+            buffers[i][4096 + i] ^= 0xFF;
+        }
+
+        // 1) Fingerprint microbench: 2,000 recheck slots (50 changed, 1,950 unchanged)
+        let t0 = Instant::now();
+        let mut changed_old = 0usize;
+        for s in 0..RECHECK_SLOTS {
+            let bi = if s < CHANGED_SLOTS { s } else { 50 + (s % 14) };
+            let b = &buffers[bi];
+            if crate::texture::fingerprint_legacy(b.as_ptr() as u64, b.len() as u64) != initial_fps[bi] {
+                changed_old += 1;
+            }
+        }
+        let fp_before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut changed_new = 0usize;
+        for s in 0..RECHECK_SLOTS {
+            let bi = if s < CHANGED_SLOTS { s } else { 50 + (s % 14) };
+            let b = &buffers[bi];
+            if crate::texture::fingerprint(b.as_ptr() as u64, b.len() as u64) != initial_fps[bi] {
+                changed_new += 1;
+            }
+        }
+        let fp_after_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(changed_old, CHANGED_SLOTS);
+        assert_eq!(changed_new, CHANGED_SLOTS);
+
+        // 2) Queue lock + hold(u64::MAX) microbench on 10,000 slots across a live HostHeap (if D3D12 available)
+        let mut q_before_ms = 0.0f64;
+        let mut q_after_ms = 0.0f64;
+        if let Some(heap) = crate::descriptor::host::HostHeap::new(false, (TOTAL_SLOTS + 64) as u32) {
+            // Populate 10,000 slots with Recheck metadata
+            for i in 0..TOTAL_SLOTS as u32 {
+                heap.test_queue_written(i, 1);
+            }
+            let (due0, _) = heap.texture_slots_due(1, TOTAL_SLOTS);
+            assert_eq!(due0.len(), TOTAL_SLOTS);
+
+            // BEFORE: per-slot texture_slot_checked + texture_slot_held(frame + 16)
+            let t2 = Instant::now();
+            for &(idx, write) in &due0 {
+                let _ = heap.texture_slot_checked(idx, write);
+                heap.texture_slot_held(idx, write, 17);
+            }
+            q_before_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            // Wake via room(20), verify all 10,000 return immediately
+            let woke = heap.texture_slots_room(20);
+            assert_eq!(woke, TOTAL_SLOTS);
+
+            // AFTER: texture_slots_due_rich + batched texture_slots_apply with hold(u64::MAX)
+            let t3 = Instant::now();
+            let (due1, _) = heap.texture_slots_due_rich(20, TOTAL_SLOTS);
+            let mut batch = Vec::with_capacity(64);
+            for slot in &due1 {
+                let _ = slot.checked;
+                batch.push(crate::descriptor::host::TextureSlotUpdate::Held(slot.index, slot.write, u64::MAX));
+                if batch.len() >= 64 {
+                    heap.texture_slots_apply(&mut batch);
+                }
+            }
+            heap.texture_slots_apply(&mut batch);
+            q_after_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+            // Verify 0 slots re-enter due at frame 1000 while `!room`, and all 10,000 wake on `room(1001)`!
+            let (still_due, _) = heap.texture_slots_due_rich(1000, TOTAL_SLOTS);
+            assert_eq!(still_due.len(), 0, "held slots must not re-enter due while !room");
+            let woke2 = heap.texture_slots_room(1001);
+            assert_eq!(woke2, TOTAL_SLOTS, "all held slots must wake immediately when room returns");
+        }
+
+        println!(
+            "TB53_MICROBENCH (10k slots, 50 changed):\n  FINGERPRINT(2k x 64KiB): before={fp_before_ms:.2}ms after={fp_after_ms:.2}ms speedup={:.2}x (changed={changed_new}/{CHANGED_SLOTS})\n  QUEUE_BATCH_10K: before={q_before_ms:.2}ms after={q_after_ms:.2}ms speedup={:.2}x",
+            fp_before_ms / fp_after_ms.max(0.001),
+            if q_after_ms > 0.0 { q_before_ms / q_after_ms } else { 0.0 },
+        );
     }
 }

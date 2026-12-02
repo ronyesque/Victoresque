@@ -728,6 +728,12 @@ struct Car {
 
 /// The key that puts the vehicle keys back on foot ([`Car`]).
 const CAR_RESYNC: u8 = b'N';
+/// The key that puts them in the vehicle ([`Car`]): the guess by the enter key
+/// goes wrong whenever a press of it neither gets in nor out (no vehicle near,
+/// an animation, a menu), and from then on Z / S fire and the mouse aims on
+/// foot, or the reverse. N and B set it right either way (neither sends
+/// anything to the title).
+const CAR_FORCE_IN: u8 = b'B';
 
 /// A pad input named in `VICTORY_CAR_AIM` / `VICTORY_CAR_FIRE` (upstream
 /// names): a button bit, or a trigger (`u32::MAX` left, `u32::MAX - 1` right).
@@ -798,8 +804,11 @@ fn in_car_with(
     let down = |vk: u8| vk != 0 && keys.iter().any(|k| k.virtual_key == vk);
     let enter = map.buttons.iter().filter(|&&(_, bit)| bit == Y).any(|&(vk, _)| down(vk));
     let resync = down(CAR_RESYNC) && !map.buttons.iter().any(|&(vk, _)| vk == CAR_RESYNC);
+    let force_in = down(CAR_FORCE_IN) && !map.buttons.iter().any(|&(vk, _)| vk == CAR_FORCE_IN);
     let inside = if resync {
         false
+    } else if force_in {
+        true
     } else if enter && !car.enter_was_down {
         !car.inside
     } else {
@@ -2460,6 +2469,12 @@ mod tests {
         // N: back on foot without sending anything.
         let (pad, _, car) = go(&[key(b'N')], mouse(false, false), car);
         assert!(!car.inside && pad.buttons == 0);
+        // B: back in the vehicle without sending anything; F then flips from there.
+        let (pad, _, car) = go(&[key(b'B')], mouse(false, false), car);
+        assert!(car.inside && pad.buttons == 0);
+        let (_, _, car) = go(&[], mouse(false, false), car);
+        let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
+        assert!(!car.inside);
         // A rebound enter key (E=Y) flips it instead of F.
         let rebound = KeyMap::new(true, Layout::Azerty, "E=Y");
         let (_, _, car) = in_car_with(&[key(b'E')], mouse(false, false), Car::default(), &rebound, RIGHT_SHOULDER, u32::MAX - 1);

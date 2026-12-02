@@ -481,10 +481,11 @@ impl<W: Work> Lane<W> {
         }
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         let mut mark = entry.mark;
+        let mut pending_floor = 0u64;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
             let later = W::mark_later();
             if later != 0 {
-                self.lock().raise(entry.queue, later);
+                pending_floor = pending_floor.max(later);
                 floor = floor.max(later);
             }
         }
@@ -530,7 +531,7 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         if later != 0 {
-                            self.lock().raise(queue, later);
+                            pending_floor = pending_floor.max(later);
                             floor = floor.max(later);
                         }
                     }
@@ -544,9 +545,13 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             entry.what.marked(mark.max(floor));
         }
+        let entry_queue = entry.queue;
         entry.what.go(forced);
         let notify = {
             let mut state = self.lock();
+            if pending_floor != 0 {
+                state.raise(entry_queue, pending_floor);
+            }
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;

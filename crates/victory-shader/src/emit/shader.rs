@@ -162,6 +162,22 @@ pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// TB70 (patch 0009): bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1` on host).
+static FEEDBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_bindless_feedback(on: bool) {
+    FEEDBACK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bindless_feedback() -> bool {
+    FEEDBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn feedback_slot() -> Option<u32> {
+    let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    (bindless_feedback() && limit > 1).then(|| limit - 1)
+}
+
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
@@ -259,6 +275,9 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// TB70 (patch 0009): feedback buffer handle cached in entry block.
+    feedback: Option<V>,
+    feedback_stores: bool,
 }
 
 impl Shader {
@@ -312,7 +331,35 @@ impl Shader {
             lds: None,
             main,
             entry,
+            feedback: None,
+            feedback_stores: false,
         }
+    }
+
+    /// TB70 (patch 0009): stores 1 into dword `index` of the raw feedback buffer at `slot`.
+    fn feedback_store(&mut self, block: usize, index: V, slot: u32) {
+        let h = match self.feedback {
+            Some(h) => h,
+            None => {
+                let s = self.m.i32(slot);
+                let (no, uniform) = (self.m.bool(false), self.m.bool(false));
+                let entry = self.entry;
+                let h = self.op(entry, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[s, no, uniform]);
+                let h = self.annotate(entry, h, 11 | 0x1000, 0);
+                self.flags |= flags::RESOURCE_HEAP;
+                self.feedback = Some(h);
+                h
+            }
+        };
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, super::bitcode::Bin::Shl, index, two);
+        let one = self.m.i32(1);
+        let iu = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, one, iu, iu, iu, mask, align]);
+        self.feedback_stores = true;
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -538,6 +585,11 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        if !sampler && !bounded && (props.0 & 0xff) <= 9
+            && let Some(fb) = feedback_slot()
+        {
+            self.feedback_store(block, index, fb);
+        }
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
@@ -601,7 +653,7 @@ impl Shader {
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+        if (!self.root_uavs.is_empty() || self.feedback_stores) && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
         let mut resources = None;
