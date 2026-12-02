@@ -56,6 +56,8 @@ $Defaults = [ordered]@{
 function Load-Settings {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
     if (Test-Path $Ini) { Get-Content $Ini | Where-Object { $_ -match '^(\w+)=(.*)$' } | ForEach-Object { $s[$Matches[1]] = $Matches[2] } }
+    # A folder pasted with "Copy as path" keeps its quotes ("C:\..."): taken out.
+    $s.GameDir = ([string]$s.GameDir).Trim().Trim('"').Trim()
     if (-not $s.GameDir) {
         foreach ($d in @((Split-Path $Root), $Root)) { if (Test-Path -LiteralPath (Join-Path $d $GameExeName)) { $s.GameDir = $d; break } }
     }
@@ -396,7 +398,7 @@ $f.Controls.AddRange(@($kl, $kt)); $y += 44
 $tierl = New-Object Windows.Forms.Label -Property @{ Location = "22,$y"; Size = '460,22'; ForeColor = $Muted }
 $f.Controls.Add($tierl); $y += 30
 # Read-Form only updates $s; victory.ini is written on Play, Warm Shaders and close.
-function Read-Form { foreach ($k in $boxes.Keys) { $s[$k] = [string]$boxes[$k].SelectedItem }; $s.GameDir = $gt.Text.Trim(); $s.Extra = $xt.Text.Trim(); $s.KeyBinds = $kt.Text.Trim() }
+function Read-Form { foreach ($k in $boxes.Keys) { $s[$k] = [string]$boxes[$k].SelectedItem }; $s.GameDir = $gt.Text.Trim().Trim('"').Trim(); $s.Extra = $xt.Text.Trim(); $s.KeyBinds = $kt.Text.Trim() }
 function Show-Tier { Read-Form; $tierl.Text = 'This PC: ' + (Get-Tier $hw $s).Summary }
 foreach ($c in $boxes.Values) { $c.Add_SelectedIndexChanged({ Show-Tier }) }
 
