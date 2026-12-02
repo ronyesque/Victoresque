@@ -1,0 +1,17 @@
+﻿GameDir=C:\Final work\victory game
+Quality=Low
+Resolution=1080p
+Console=Series S
+FrameRate=Uncapped (unstable)
+RayTracing=Off
+Window=Windowed
+Overlay=On
+Mouse=On
+Keyboard=AZERTY
+KeyBinds=M=Menu;T=Up
+Performance=On
+Upscaler=FSR 4 (RX 9000)
+UpscaleQuality=Quality
+FrameGen=FSR 4 FG (RX 9000)
+Precompile=On
+Extra=VICTORY_WINDOW_KB=512;VICTORY_WINDOW_TAILS=1;VICTORY_SCRATCH_SPARE_MB=512;VICTORY_LIST_IDLE_MOST=2048;VICTORY_CARD_WINDOW_IDLE_MS=30000;VICTORY_TABLE_CACHE=0
